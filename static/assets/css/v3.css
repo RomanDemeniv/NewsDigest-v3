@@ -1,0 +1,62 @@
+/* NewsDigest v3 — минимальные дополнения к визуальной системе v1.
+   Основные токены, темы, карточки, фильтр и адаптивность — в main.css. */
+
+.notice + .notice {
+  margin-top: 0.8rem;
+}
+
+.notice h3 {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+  line-height: 1.3;
+}
+
+.notice .section-note {
+  margin-bottom: 0;
+}
+
+/* Явная маркировка синтетического набора во всех версиях интерфейса. */
+.dataset-badge {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  border: 1px dashed var(--warn);
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.pill--delay {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* Статус выпуска за сегодня: статическая основа и обновление из v3.js. */
+.freshness {
+  margin: 1rem 0 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.freshness-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 0.8rem;
+  flex-wrap: wrap;
+}
+
+.freshness h2 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.freshness .section-note {
+  margin: 0.4rem 0 0;
+}
