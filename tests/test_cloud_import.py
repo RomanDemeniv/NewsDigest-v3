@@ -527,6 +527,18 @@ class DriveIsolationTest(unittest.TestCase):
         self.assertTrue(all(probe["denied"] for probe in report.write_probes))
         self.assertFalse(report.folder_capabilities["canEdit"])
 
+    def test_isolation_tolerates_acl_listing_403_for_reader(self) -> None:
+        def forbidden_acl(method, url, headers, data):
+            return _json_response(403, {"error": {"message": "forbidden"}})
+
+        handler = self._handler({"_folder_permissions": forbidden_acl, "_file_permissions": forbidden_acl})
+        with mock.patch.dict(os.environ, AUTH_ENV, clear=False):
+            report = run_isolation_checks(folder_id=FOLDER_ID, forbidden=self.forbidden, transport=FakeTransport(handler))
+        self.assertEqual(report.problems, [])
+        self.assertFalse(report.folder_acl_readable)
+        self.assertEqual(report.folder_permissions, [])
+        self.assertEqual(report.folder_capabilities["canEdit"], False)
+
     def test_isolation_fails_on_extra_acl_edit_right_and_write(self) -> None:
         file_item = drive_file(content=b'{"x": 1}\n')
 

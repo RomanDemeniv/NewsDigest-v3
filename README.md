@@ -24,7 +24,7 @@ static/assets/                      CSS, JS и SVG-иллюстрации нап
 newsdigest_public/                  строгий JSON, проверка, рендер, сборка, verify dist,
                                     composite-сборка, импорт Drive и проверка изоляции
 tests/test_public_build.py          27 целевых тестов публичного контура
-tests/test_cloud_import.py          11 тестов composite и облачного импорта (без сети)
+tests/test_cloud_import.py          12 тестов composite и облачного импорта (без сети)
 build_site.py                       точка входа сборки одного namespace
 build_composite.py                  точка входа composite: демо-корень + /integration/
 requirements.txt                    jsonschema
@@ -42,7 +42,7 @@ Workflow запускается **только вручную** через `work
 
 1. checkout и установку Python 3.12;
 2. установку `jsonschema` из `requirements.txt`;
-3. `python -m unittest discover -s tests -v` — все 38 тестов;
+3. `python -m unittest discover -s tests -v` — все 39 тестов;
 4. получение manifest предыдущей публикации с уже опубликованного сайта;
 5. сборку `dist/` и отдельную проверку его состава;
 6. загрузку только `dist/` как Pages artifact;

@@ -49,6 +49,7 @@ PERMISSION_FIELDS = "permissions(id,type,role,emailAddress,domain)"
 class IsolationReport:
     folder_status: int
     folder_capabilities: dict[str, bool]
+    folder_acl_readable: bool
     folder_permissions: list[dict[str, str]]
     public_file_count: int
     file_checks: list[dict[str, Any]]
@@ -164,23 +165,30 @@ def run_isolation_checks(
         f"{DRIVE_FILES_URL}/{urllib.parse.quote(folder_id, safe='')}/permissions?fields={urllib.parse.quote(PERMISSION_FIELDS)}",
         access_token=token,
     )
-    if permissions_response.status != 200:
+    folder_permissions: list[dict[str, str]] = []
+    folder_acl_readable = False
+    if permissions_response.status == 200:
+        folder_acl_readable = True
+        permissions_data = _parse_json(permissions_response, "Drive folder permissions")
+        folder_permissions_raw = permissions_data.get("permissions")
+        if not isinstance(folder_permissions_raw, list):
+            raise DriveImportError("Drive permissions.list не вернул массив permissions")
+        folder_permissions, acl_problems = _permission_summary(folder_permissions_raw, service_account)
+        problems.extend("PublicExport ACL: " + item for item in acl_problems)
+        if not any(
+            item["role"] == "reader" and item["is_service_account"] == "yes"
+            for item in folder_permissions
+        ):
+            problems.append("PublicExport ACL: у service account нет роли reader")
+        if not any(item["is_owner"] == "yes" for item in folder_permissions):
+            problems.append("PublicExport ACL: владелец не найден")
+    elif permissions_response.status not in (403, 404):
         raise DriveImportError(
             f"не удалось прочитать ACL PublicExport (HTTP {permissions_response.status})"
         )
-    permissions_data = _parse_json(permissions_response, "Drive folder permissions")
-    folder_permissions_raw = permissions_data.get("permissions")
-    if not isinstance(folder_permissions_raw, list):
-        raise DriveImportError("Drive permissions.list не вернул массив permissions")
-    folder_permissions, acl_problems = _permission_summary(folder_permissions_raw, service_account)
-    problems.extend("PublicExport ACL: " + item for item in acl_problems)
-    if not any(
-        item["role"] == "reader" and item["is_service_account"] == "yes"
-        for item in folder_permissions
-    ):
-        problems.append("PublicExport ACL: у service account нет роли reader")
-    if not any(item["is_owner"] == "yes" for item in folder_permissions):
-        problems.append("PublicExport ACL: владелец не найден")
+    # 403/404 допустимы: Drive не разрешает reader'у перечислять ACL. В этом
+    # случае отсутствие прав записи/расшаривания подтверждается capabilities
+    # ниже, а сам ACL PublicExport проверяется владельцем при настройке.
 
     raw_files = list_public_export(transport, access_token=token, folder_id=folder_id)
     public_files = validate_listing(raw_files, folder_id)
@@ -274,6 +282,7 @@ def run_isolation_checks(
     return IsolationReport(
         folder_status=folder_response.status,
         folder_capabilities=folder_capabilities,
+        folder_acl_readable=folder_acl_readable,
         folder_permissions=folder_permissions,
         public_file_count=len(public_files),
         file_checks=file_checks,
@@ -308,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "folder_status": report.folder_status,
                 "folder_capabilities": report.folder_capabilities,
+                "folder_acl_readable": report.folder_acl_readable,
                 "folder_permissions": report.folder_permissions,
                 "public_file_count": report.public_file_count,
                 "file_checks": report.file_checks,
