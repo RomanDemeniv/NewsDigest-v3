@@ -99,6 +99,24 @@ class AutomationWorkflowTest(unittest.TestCase):
         self.assertNotIn("contents: write", deploy_block)
         self.assertIn("persist-credentials: false", self.text)
 
+        # Keepalive не получает OIDC/Pages и других прав, запускается только
+        # по расписанию после успешной сборки, пишет лишь heartbeat.
+        keepalive_block = self.text.split("  keepalive:", 1)[1]
+        self.assertIn("    permissions:\n      contents: write\n    steps:", keepalive_block)
+        self.assertIn(
+            "if: ${{ always() && github.event_name == 'schedule' && needs.build.result == 'success' }}",
+            keepalive_block,
+        )
+        self.assertNotIn("id-token", keepalive_block)
+        self.assertNotIn("deploy-pages", keepalive_block)
+        self.assertNotIn("google-github-actions", keepalive_block)
+        self.assertNotIn("drive_import", keepalive_block)
+        self.assertIn("persist-credentials: false", keepalive_block)
+        self.assertIn("git add .automation/heartbeat.json", keepalive_block)
+        self.assertNotIn("git add -A", keepalive_block)
+        self.assertIn("push origin HEAD:main; then", keepalive_block)
+        self.assertNotIn("--force", keepalive_block)
+
 
 if __name__ == "__main__":
     unittest.main()
