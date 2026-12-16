@@ -29,6 +29,7 @@ newsdigest_public/                  строгий JSON, проверка, ре�
                                     composite-сборка, импорт Drive и проверка изоляции
 tests/test_public_build.py          27 целевых тестов публичного контура
 tests/test_cloud_import.py          16 тестов composite и облачного импорта (без сети)
+tests/test_production_status.py     5 тестов отсутствия и задержки production-выпуска
 build_site.py                       точка входа сборки одного namespace
 build_composite.py                  точка входа composite: корень + /integration/ + /production/
 requirements.txt                    jsonschema
@@ -46,7 +47,7 @@ Workflow запускается **только вручную** через `work
 
 1. checkout и установку Python 3.12;
 2. установку `jsonschema` из `requirements.txt`;
-3. `python -m unittest discover -s tests -v` — все 43 теста;
+3. `python -m unittest discover -s tests -v` — все 48 тестов;
 4. получение manifest предыдущей публикации с уже опубликованного сайта;
 5. сборку `dist/` и отдельную проверку его состава;
 6. загрузку только `dist/` как Pages artifact;
@@ -153,7 +154,10 @@ Apps Script по утверждённому SHA-256 кандидата; зате
 файл, сверяет `expected_sha256`, собирает composite и публикует его.
 
 В Production-workflow `expected_sha256` применяется к production PublicExport, а не к
-integration. Расписание и `auto` пока не включены.
+integration. После сборки workflow печатает статус актуальности production-выпуска
+(`no_publication`, `ok`, `waiting`, `delayed` или `future`) с учётом отдельных времён
+06:50 и `PRODUCTION_RELEASE_READY_MSK`; это не блокирует публикацию уже проверенного
+выпуска. Расписание и `auto` пока не включены.
 
 ### Первый и повторные запуски
 

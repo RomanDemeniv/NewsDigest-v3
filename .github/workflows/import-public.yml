@@ -238,6 +238,10 @@ jobs:
           print("composite dist verification: OK")
           PY
 
+      - name: Report production freshness
+        shell: bash
+        run: python -m newsdigest_public.production_status --manifest dist/production/data/manifest.json --release-ready-msk "$PRODUCTION_RELEASE_READY_MSK"
+
       - name: Remove downloaded source and publication state before artifact upload
         shell: bash
         run: rm -rf .import .publication
