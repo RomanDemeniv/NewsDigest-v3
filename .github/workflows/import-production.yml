@@ -1,6 +1,9 @@
 name: "NewsDigest v3 — импорт ProductionPublicExport (Google Drive → composite GitHub Pages)"
 
-# Только ручной запуск. Awaiting separate approval for schedule/auto.
+# Ручной запуск (workflow_dispatch) и автоматический импорт по расписанию.
+# Расписание действует только для workflow в default-ветке (main); до слияния
+# подготовленной ветки оно неактивно. Автоматическая публикация в Drive
+# включается отдельно в Apps Script (EXPORT_MODE=auto + time-driven триггер).
 # Durable GitHub OIDC → Google STS → IAM Credentials generateAccessToken
 # (drive.readonly, 600 s). Токены остаются только в памяти job.
 # Публикуется единый composite-артефакт: корень + /integration/ + /production/.
@@ -22,9 +25,13 @@ name: "NewsDigest v3 — импорт ProductionPublicExport (Google Drive → c
         required: false
         default: ""
         type: string
-  # Неактивно до слияния ветки в main и обновления WIF-условия.
+  # Время в UTC (МСК = UTC+3). Шесть попыток до 09:00 МСК, контроль дедлайна
+  # в 09:17 и догоняющие запуски днём. Один и тот же выпуск обрабатывается
+  # идемпотентно; повторный deploy не создаёт дублей в production-данных.
   schedule:
-    - cron: '17 3,7,11,15 * * *' # 06:17, 10:17, 14:17, 18:17 МСК
+    - cron: '17,47 3-5 * * *' # 06:17, 06:47, 07:17, 07:47, 08:17, 08:47 МСК
+    - cron: '17 6 * * *' # 09:17 МСК — контроль дедлайна 09:00
+    - cron: '17 7,11,15 * * *' # 10:17, 14:17, 18:17 МСК — догоняющие запуски
 
 permissions: {}
 
@@ -44,6 +51,9 @@ env:
 
 jobs:
   build:
+    outputs:
+      freshness_code: ${{ steps.freshness.outputs.code }}
+      freshness_note: ${{ steps.freshness.outputs.note }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -85,7 +95,7 @@ jobs:
           base="${PAGES_URL%/}"
           fetch_manifest() {
             local url="$1" out="$2" code
-            code="$(curl -sS -L --connect-timeout 20 --max-time 60 -o "$out" -w '%{http_code}' "$url" || true)"
+            code="$(curl -sS -L --connect-timeout 20 --max-time 60 --retry 2 --retry-delay 3 --retry-connrefused -o "$out" -w '%{http_code}' "$url" || true)"
             if [ -z "$code" ]; then code="000"; fi
             printf '%s' "$code"
           }
@@ -154,8 +164,25 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha256 }}
         run: |
           set -euo pipefail
-          python -m newsdigest_public.drive_import --folder-id "$PUBLIC_EXPORT_FOLDER_ID" --output .import/integration
-          python -m newsdigest_public.drive_import --folder-id "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" --output .import/production --expected-sha256 "$EXPECTED_SHA" --allow-empty
+          # Три попытки на временные сбои OIDC/STS/Drive. Импорт идемпотентен:
+          # каталог вывода пересоздаётся, а публичные данные не изменяются.
+          retry_import() {
+            local output_dir="$1"
+            shift
+            local attempt rc
+            for attempt in 1 2 3; do
+              rm -rf -- "$output_dir"
+              "$@" && return 0
+              rc=$?
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::Импорт в ${output_dir} не удался (попытка ${attempt}/3, код ${rc}); повтор через $((attempt * 10)) с."
+                sleep $((attempt * 10))
+              fi
+            done
+            return "$rc"
+          }
+          retry_import .import/integration python -m newsdigest_public.drive_import --folder-id "$PUBLIC_EXPORT_FOLDER_ID" --output .import/integration
+          retry_import .import/production python -m newsdigest_public.drive_import --folder-id "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" --output .import/production --expected-sha256 "$EXPECTED_SHA" --allow-empty
 
       - name: Refuse real production data during empty bootstrap
         if: ${{ inputs.bootstrap_production }}
@@ -219,8 +246,49 @@ jobs:
           PY
 
       - name: Report production freshness
+        id: freshness
         shell: bash
-        run: python -m newsdigest_public.production_status --manifest dist/production/data/manifest.json --release-ready-msk "$PRODUCTION_RELEASE_READY_MSK"
+        run: |
+          set -euo pipefail
+          python -m newsdigest_public.production_status \
+            --manifest dist/production/data/manifest.json \
+            --release-ready-msk "$PRODUCTION_RELEASE_READY_MSK" > freshness-status.json
+          cat freshness-status.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          status = json.loads(Path("freshness-status.json").read_text(encoding="utf-8"))
+          code = str(status.get("code") or "")
+          note = str(status.get("note") or "").replace("\n", " ")
+          summary = [
+              "### Состояние production-выпуска",
+              "",
+              "| Поле | Значение |",
+              "|---|---|",
+              f"| Код | `{code}` |",
+              f"| Статус | {status.get('label', '')} |",
+              f"| Последний выпуск | {status.get('latest_date') or 'нет'} |",
+              f"| Сегодня (МСК) | {status.get('today', '')} |",
+              f"| Время готовности | {status.get('release_ready_msk', '')} МСК |",
+              "",
+              note,
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(summary) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"code={code}\n")
+              handle.write(f"note={note}\n")
+          if code == "delayed":
+              print("::error title=Production release missing::" + note)
+          elif code == "future":
+              print("::warning title=Production release date in future::" + note)
+          elif code == "waiting":
+              print("::notice title=Production release is not ready yet::" + note)
+          elif code == "no_publication":
+              print("::warning title=No production releases::" + note)
+          PY
 
       - name: Remove downloaded source and publication state before artifact upload
         shell: bash
@@ -247,3 +315,103 @@ jobs:
       - name: Deploy composite site to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+
+      # Дедлайн проверяется после deploy: уже собранный и проверенный выпуск
+      # (включая догоняющий) публикуется, а отсутствие сегодняшнего выпуска
+      # после 09:00 МСК даёт заметный failed-run и аннотацию без отката сайта.
+      - name: Fail when the daily release missed the 09:00 MSK deadline
+        if: needs.build.outputs.freshness_code == 'delayed'
+        shell: bash
+        env:
+          FRESHNESS_NOTE: ${{ needs.build.outputs.freshness_note }}
+        run: |
+          echo "::error title=Production release missing::$FRESHNESS_NOTE"
+          exit 1
+
+  keepalive:
+    name: Keep scheduled workflow active
+    needs: [build, deploy]
+    # GitHub отключает schedule в публичном репозитории после 60 дней без
+    # коммитов; workflow runs активностью не считаются. Раз в 20 дней
+    # добавляется безобидный heartbeat-коммит. Job нужен только для schedule,
+    # не получает OIDC/Drive-доступа и имеет только право записи contents.
+    if: ${{ always() && github.event_name == 'schedule' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Commit heartbeat at most once per 20 days
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          today="$(TZ=Europe/Moscow date +%F)"
+          due="$(python - "$today" <<'PY'
+          import datetime
+          import json
+          import pathlib
+          import sys
+
+          path = pathlib.Path(".automation/heartbeat.json")
+          today = datetime.date.fromisoformat(sys.argv[1])
+          last = None
+          if path.exists():
+              try:
+                  last = datetime.date.fromisoformat(
+                      json.loads(path.read_text(encoding="utf-8")).get("last_heartbeat", "")
+                  )
+              except (ValueError, TypeError, json.JSONDecodeError):
+                  last = None
+          print("true" if last is None or (today - last).days >= 20 else "false")
+          PY
+          )"
+          if [ "$due" != "true" ]; then
+            echo "Heartbeat is not due yet (last_heartbeat is fresher than 20 days)."
+            exit 0
+          fi
+          mkdir -p .automation
+          python - "$today" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          Path(".automation/heartbeat.json").write_text(
+              json.dumps(
+                  {
+                      "last_heartbeat": sys.argv[1],
+                      "purpose": "Keeps GitHub scheduled workflows active; no production data.",
+                  },
+                  ensure_ascii=False,
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .automation/heartbeat.json
+          git commit -m "chore: automation heartbeat ${today}"
+          for attempt in 1 2 3; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              sleep $((attempt * 5))
+              continue
+            fi
+            if git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin HEAD:main; then
+              echo "Heartbeat committed for ${today}."
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "::error title=Automation heartbeat failed::Could not push heartbeat commit. Check repository Actions workflow permissions (contents write)."
+          exit 1
