@@ -3,16 +3,22 @@
 Проверка выполняется до замены предыдущей корректной сборки. Любая
 неожиданная файловая запись, дублирующийся HTML id или битая локальная
 ссылка останавливает сборку.
+
+Для composite-сайта дополнительно проверяется, что каждый namespace
+(корневой демонстрационный и ``/integration/``) имеет собственный manifest,
+а локальные ссылки не выходят за пределы своего namespace.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from html.parser import HTMLParser
 from pathlib import Path
 
 from .render import TOPICS
+from .strict_json import StrictJSONError, parse
 
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -25,6 +31,10 @@ STATIC_FILES = (
 # SVG направлений пока не используются в HTML, но разрешены как визуальный
 # резерв v1 и копируются только по явному allow-list.
 DIRECTION_FILES = tuple(f"assets/img/directions/{filename}" for _, _, filename in TOPICS)
+
+INTEGRATION_MOUNT = "integration"
+RESERVED_PRODUCTION_MOUNT = "production"
+COMPOSITE_MOUNTS = ("", f"{INTEGRATION_MOUNT}/")
 
 
 class _PageParser(HTMLParser):
@@ -62,12 +72,8 @@ def _allowed_files(dates: list[str], active_files: list[str]) -> set[str]:
     return allowed
 
 
-def verify_dist(dist_dir: Path, *, dates: list[str], active_files: list[str]) -> list[str]:
+def _collect_actual(dist_dir: Path) -> tuple[set[str], list[str]]:
     problems: list[str] = []
-    if not dist_dir.is_dir():
-        return [f"dist не является каталогом: {dist_dir}"]
-
-    allowed = _allowed_files(dates, active_files)
     actual: set[str] = set()
     for root, dirs, files in os.walk(dist_dir):
         root_path = Path(root)
@@ -78,14 +84,27 @@ def verify_dist(dist_dir: Path, *, dates: list[str], active_files: list[str]) ->
         for name in files:
             relative = (root_path / name).relative_to(dist_dir).as_posix()
             actual.add(relative)
+    return actual, problems
 
-    extra = sorted(actual - allowed)
-    missing = sorted(allowed - actual)
-    for path in extra:
-        problems.append(f"неразрешённый файл в dist: {path}")
-    for path in missing:
-        problems.append(f"обязательный файл отсутствует в dist: {path}")
 
+def _mount_of(relative: str, mounts: tuple[str, ...]) -> str:
+    """Вернуть корневой mount (с завершающим ``/`` или пустой), к которому относится путь."""
+    best = ""
+    for mount in mounts:
+        if mount == "":
+            continue
+        if relative == mount.rstrip("/") or relative.startswith(mount):
+            if len(mount) > len(best):
+                best = mount
+    return best
+
+
+def _verify_html(
+    dist_dir: Path,
+    actual: set[str],
+    namespace_mounts: tuple[str, ...] | None = None,
+) -> list[str]:
+    problems: list[str] = []
     html_files = sorted(path for path in actual if path.endswith(".html"))
     parsed: dict[str, _PageParser] = {}
     ids_by_file: dict[str, set[str]] = {}
@@ -106,6 +125,7 @@ def verify_dist(dist_dir: Path, *, dates: list[str], active_files: list[str]) ->
         ids_by_file[relative] = seen
 
     for relative, parser in sorted(parsed.items()):
+        owner_mount = _mount_of(relative, namespace_mounts) if namespace_mounts is not None else None
         for tag, attribute, raw_value in parser.refs:
             value = raw_value.strip()
             if not value:
@@ -134,9 +154,159 @@ def verify_dist(dist_dir: Path, *, dates: list[str], active_files: list[str]) ->
             if target not in actual:
                 problems.append(f"{relative}: локальная ссылка ведёт на отсутствующий файл: {value!r}")
                 continue
+            if namespace_mounts is not None and _mount_of(target, namespace_mounts) != owner_mount:
+                problems.append(
+                    f"{relative}: ссылка выходит за пределы своего namespace: {value!r}"
+                )
+                continue
             if fragment and target.endswith(".html"):
                 target_ids = ids_by_file.get(target)
                 if target_ids is not None and fragment not in target_ids:
                     problems.append(f"{relative}: якорь {value!r} не найден в {target}")
 
+    return problems
+
+
+def verify_dist(dist_dir: Path, *, dates: list[str], active_files: list[str]) -> list[str]:
+    problems: list[str] = []
+    if not dist_dir.is_dir():
+        return [f"dist не является каталогом: {dist_dir}"]
+
+    allowed = _allowed_files(dates, active_files)
+    actual, collect_problems = _collect_actual(dist_dir)
+    problems.extend(collect_problems)
+
+    extra = sorted(actual - allowed)
+    missing = sorted(allowed - actual)
+    for path in extra:
+        problems.append(f"неразрешённый файл в dist: {path}")
+    for path in missing:
+        problems.append(f"обязательный файл отсутствует в dist: {path}")
+
+    problems.extend(_verify_html(dist_dir, actual))
+    return problems
+
+
+def _verify_namespace_manifest(
+    dist_dir: Path,
+    manifest_relative: str,
+    label: str,
+    dates: list[str],
+    active_files: list[str],
+) -> list[str]:
+    """Проверить manifest namespace и SHA-256 активных файлов его данных."""
+    problems: list[str] = []
+    path = dist_dir / manifest_relative
+    try:
+        document = parse(path.read_bytes())
+    except OSError as exc:
+        return [f"{label}: manifest не читается: {exc}"]
+    except StrictJSONError as exc:
+        return [f"{label}: manifest повреждён: {exc.message}"]
+    manifest = document.data
+    if not isinstance(manifest, dict):
+        return [f"{label}: manifest должен быть объектом"]
+    editions = manifest.get("editions")
+    if not isinstance(editions, list) or not editions:
+        return [f"{label}: manifest не содержит editions"]
+
+    namespace_prefix = manifest_relative[: -len("data/manifest.json")]
+    manifest_dates: list[str] = []
+    manifest_files: set[str] = set()
+    for index, item in enumerate(editions):
+        if not isinstance(item, dict):
+            problems.append(f"{label}: manifest.editions[{index}] должен быть объектом")
+            continue
+        date = item.get("date")
+        active_file = item.get("active_file")
+        active_sha256 = item.get("active_sha256")
+        if not isinstance(date, str) or not date:
+            problems.append(f"{label}: manifest.editions[{index}].date отсутствует")
+            continue
+        if not isinstance(active_file, str) or not active_file:
+            problems.append(f"{label}: manifest.editions[{index}].active_file отсутствует")
+            continue
+        if not isinstance(active_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", active_sha256):
+            problems.append(f"{label}: manifest.editions[{index}].active_sha256 некорректен")
+            continue
+        manifest_dates.append(date)
+        manifest_files.add(active_file)
+        data_path = dist_dir / f"{namespace_prefix}data/editions/{active_file}"
+        try:
+            actual_sha256 = hashlib.sha256(data_path.read_bytes()).hexdigest()
+        except OSError:
+            problems.append(f"{label}: файл данных отсутствует: data/editions/{active_file}")
+            continue
+        if actual_sha256 != active_sha256:
+            problems.append(f"{label}: SHA-256 файла data/editions/{active_file} не совпадает с manifest")
+
+    if sorted(manifest_dates) != sorted(dates):
+        problems.append(f"{label}: manifest содержит другой набор дат")
+    if manifest_files != set(active_files):
+        problems.append(f"{label}: manifest содержит другой набор активных файлов")
+    return problems
+
+
+def verify_composite_dist(
+    dist_dir: Path,
+    *,
+    root_dates: list[str],
+    root_active_files: list[str],
+    integration_dates: list[str],
+    integration_active_files: list[str],
+) -> list[str]:
+    """Проверить composite dist: демо-корень + независимый /integration/.
+
+    - допускается только объединение allow-list корня и ``integration/``;
+    - ``production/`` зарезервирован и не должен присутствовать;
+    - manifests namespace независимы и совпадают с ожидаемым составом;
+    - SHA-256 активных данных совпадает с manifest;
+    - локальные ссылки не пересекают границу namespace.
+    """
+    problems: list[str] = []
+    if not dist_dir.is_dir():
+        return [f"dist не является каталогом: {dist_dir}"]
+
+    root_allowed = _allowed_files(root_dates, root_active_files)
+    integration_allowed = {
+        f"{INTEGRATION_MOUNT}/{path}"
+        for path in _allowed_files(integration_dates, integration_active_files)
+    }
+    overlap = sorted(root_allowed & integration_allowed)
+    for path in overlap:
+        problems.append(f"allow-list namespace пересекается: {path}")
+    allowed = root_allowed | integration_allowed
+
+    actual, collect_problems = _collect_actual(dist_dir)
+    problems.extend(collect_problems)
+
+    reserved = sorted(
+        path
+        for path in actual
+        if path == RESERVED_PRODUCTION_MOUNT or path.startswith(f"{RESERVED_PRODUCTION_MOUNT}/")
+    )
+    for path in reserved:
+        problems.append(f"зарезервированный namespace production не должен публиковаться: {path}")
+    extra = sorted(actual - allowed)
+    missing = sorted(allowed - actual)
+    for path in extra:
+        problems.append(f"неразрешённый файл в composite dist: {path}")
+    for path in missing:
+        problems.append(f"обязательный файл отсутствует в composite dist: {path}")
+
+    problems.extend(
+        _verify_namespace_manifest(
+            dist_dir, "data/manifest.json", "root", root_dates, root_active_files
+        )
+    )
+    problems.extend(
+        _verify_namespace_manifest(
+            dist_dir,
+            f"{INTEGRATION_MOUNT}/data/manifest.json",
+            "integration",
+            integration_dates,
+            integration_active_files,
+        )
+    )
+    problems.extend(_verify_html(dist_dir, actual, COMPOSITE_MOUNTS))
     return problems

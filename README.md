@@ -1,12 +1,15 @@
 # NewsDigest v3 — публичный портал на синтетических данных
 
 Пилотный статический сайт NewsDigest, публикуемый через GitHub Actions и GitHub Pages.
-Проект автономен: для сборки и просмотра не нужны локальный сервер, VPN, Telegram,
-Google Drive, SQLite, OAuth, секреты или платные API.
+Демонстрационный сайт автономен: для его локальной сборки и просмотра не нужны сервер,
+VPN, Telegram, Google Drive, SQLite, OAuth, секреты или платные API. Интеграционный
+namespace `/integration/` наполняется ручным workflow из Google Drive PublicExport через
+GitHub OIDC/WIF без долгоживущих ключей.
 
 - **Сайт:** https://romandemeniv.github.io/NewsDigest-v3/
 - **Репозиторий:** https://github.com/RomanDemeniv/NewsDigest-v3
-- **Workflow:** [.github/workflows/pages-synthetic.yml](.github/workflows/pages-synthetic.yml)
+- **Workflow демо-сайта:** [.github/workflows/pages-synthetic.yml](.github/workflows/pages-synthetic.yml)
+- **Workflow импорта PublicExport:** [.github/workflows/import-public.yml](.github/workflows/import-public.yml)
 
 На всех страницах и во входных данных явно указано, что используются **синтетические
 данные**. Реальные приватные выпуски в этот репозиторий не входят.
@@ -18,11 +21,14 @@ schema/public-edition.schema.json   PublicEdition v1.0 (JSON Schema 2020-12)
 schema/README.md                    таблица полей и правил публичного выпуска
 data/editions/                      3 синтетических выпуска (2 даты, r001 и r002)
 static/assets/                      CSS, JS и SVG-иллюстрации направлений
-newsdigest_public/                  строгий JSON, проверка, рендер, сборка, verify dist
-tests/test_public_build.py          27 целевых тестов
-build_site.py                       точка входа сборки
+newsdigest_public/                  строгий JSON, проверка, рендер, сборка, verify dist,
+                                    composite-сборка, импорт Drive и проверка изоляции
+tests/test_public_build.py          27 целевых тестов публичного контура
+tests/test_cloud_import.py          11 тестов composite и облачного импорта (без сети)
+build_site.py                       точка входа сборки одного namespace
+build_composite.py                  точка входа composite: демо-корень + /integration/
 requirements.txt                    jsonschema
-.github/workflows/                  ручной workflow GitHub Actions → GitHub Pages
+.github/workflows/                  ручные workflow GitHub Actions → GitHub Pages
 ```
 
 `dist/` генерируется сборкой и в Git не хранится. Сайт полностью статический:
@@ -36,7 +42,7 @@ Workflow запускается **только вручную** через `work
 
 1. checkout и установку Python 3.12;
 2. установку `jsonschema` из `requirements.txt`;
-3. `python -m unittest discover -s tests -v` — все 27 тестов;
+3. `python -m unittest discover -s tests -v` — все 38 тестов;
 4. получение manifest предыдущей публикации с уже опубликованного сайта;
 5. сборку `dist/` и отдельную проверку его состава;
 6. загрузку только `dist/` как Pages artifact;
@@ -59,6 +65,62 @@ Workflow запускается **только вручную** через `work
 
 Секреты, сервисные аккаунты и дополнительные подписки не требуются. Используется
 штатный `GITHUB_TOKEN`.
+
+### Composite-публикация и `/integration/`
+
+GitHub Pages заменяет сайт целиком, поэтому публикуется единый артефакт из двух
+namespace:
+
+- `/` — существующий демонстрационный сайт (`data/editions/`, manifest
+  `data/manifest.json`). Его данные и разметка не изменены; демонстрационная часть
+  composite-сборки побайтно совпадает с отдельной сборкой `build_site.py`.
+- `/integration/` — интеграционный namespace с синтетическим выпуском из Google Drive
+  PublicExport, собственным manifest `integration/data/manifest.json` и явной
+  маркировкой синтетических данных.
+- `/production/` — зарезервирован для будущих реальных выпусков. На этом этапе он не
+  собирается и не публикуется; появление `production/` в `dist/` отклоняется проверкой.
+
+Ручной workflow [import-public.yml](.github/workflows/import-public.yml):
+
+1. проходит тесты;
+2. получает доверенные manifest корня и `/integration/` с опубликованного сайта
+   (`data/manifest.json` обязан быть доступен; отсутствие
+   `integration/data/manifest.json` допускается только при явном
+   `bootstrap_integration=true` и только по HTTP 404);
+3. получает короткоживущий токен service account через GitHub OIDC → Google STS →
+   IAM Credentials с единственной областью `drive.readonly` (600 с, только в памяти
+   job; долгоживущие ключи и OAuth-токен владельца не используются);
+4. полностью листингует PublicExport с пагинацией, отклоняя вложенные папки, лишние
+   файлы, неверный MIME/размер/SHA-256, неполный листинг и повторяющиеся страницы;
+5. скачивает только `public-YYYY-MM-DD-rNNN.json` и сверяет размер и SHA-256;
+6. проверяет фактическую изоляцию: чтение PublicExport разрешено, запись и изменение
+   запрещены, чтение Incoming/Review и других закрытых ресурсов запрещено (HTTP 403/404);
+7. собирает composite с независимой историей каждого namespace и проверяет allow-list,
+   manifest, SHA-256 данных и ссылки; при любой ошибке deploy не выполняется и
+   предыдущий сайт сохраняется;
+8. загружает только `dist/` и публикует через штатный GitHub Pages deploy.
+
+Workflow использует общие права jobs (`contents: read`, `pages: read`, `id-token:
+write` для сборки; `pages: write`, `id-token: write` для deploy), закреплённые по SHA
+actions и общую с demo-workflow группу `concurrency: pages` с `cancel-in-progress:
+false`. Несекретные идентификаторы заданы переменными репозитория:
+`GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`, `PUBLIC_EXPORT_FOLDER_ID`,
+`OIDC_AUDIENCE`, `FORBIDDEN_DRIVE_IDS`.
+
+Параметры ручного запуска:
+
+- `bootstrap_integration` — первая публикация `/integration/` при подтверждённом HTTP 404;
+  при уже существующем manifest запуск с `true` отклоняется;
+- `dry_run` — сборка и проверка без artifact/deploy (безопасная диагностика);
+- `expected_sha256` — необязательное требование совпадения SHA-256 одного из скачанных
+  файлов с ранее подтверждённым значением;
+- `diagnostic_source_folder_id` и `diagnostic_drop_file` — только при `dry_run=true`:
+  проверка отказа при недоступном/неполном источнике без изменения PublicExport.
+
+После появления `/integration/` workflow `pages-synthetic.yml` при публикации проверяет
+`/integration/data/manifest.json` и отказывается публиковать demo-only артефакт (HTTP 200),
+чтобы не удалить интеграционный namespace. Обновления сайта идут через `import-public.yml`,
+который сохраняет демонстрационный корень.
 
 ### Первый и повторные запуски
 
@@ -118,6 +180,12 @@ python -m http.server 8765 --directory dist
 на `example.org`. Даты — 2027-01-10 и 2027-01-11, окно выпуска — 06:50–06:50 МСК.
 У выпуска за 2027-01-11 есть ревизии r001 и r002; активна r002, история отражена в
 `data/manifest.json`.
+
+Интеграционный namespace `/integration/` в этом пилоте содержит синтетический выпуск
+`public-2026-12-14-r001.json` из пилотной папки PublicExport (6243 байта, SHA-256
+`cd7c9b84c9bb5ce83ba68ac5334d6ca30149faae136a8ccc46696aa44344e2c2`) и имеет собственный
+manifest `integration/data/manifest.json`. Демонстрационные даты января 2027 года в него
+не попадают.
 
 На сайте работает: главная последнего выпуска, главное событие, основные события,
 короткие новости, фильтр по восьми направлениям, архив по датам, ссылки на источники,
