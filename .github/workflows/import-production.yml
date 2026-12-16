@@ -132,7 +132,7 @@ jobs:
             echo "::error::expected_sha256 должен быть 64 hex-символами в нижнем регистре."
             exit 1
           fi
-          if [ -z "$PRODUCTION_GCP_WORKLOAD_IDENTITY_PROVIDER" ] || [ -z "$GCP_SERVICE_ACCOUNT" ] || [ -z "$PUBLIC_EXPORT_FOLDER_ID" ] || [ -z "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" ] || [ -z "$OIDC_AUDIENCE" ]; then
+          if [ -z "$GCP_WORKLOAD_IDENTITY_PROVIDER" ] || [ -z "$GCP_SERVICE_ACCOUNT" ] || [ -z "$PUBLIC_EXPORT_FOLDER_ID" ] || [ -z "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" ] || [ -z "$OIDC_AUDIENCE" ]; then
             echo "::error::Не заданы обязательные переменные production-workflow."
             exit 1
           fi
