@@ -1,18 +1,22 @@
-# NewsDigest v3 — публичный портал на синтетических данных
+# NewsDigest v3 — публичный портал NewsDigest
 
-Пилотный статический сайт NewsDigest, публикуемый через GitHub Actions и GitHub Pages.
+Статический сайт NewsDigest, публикуемый через GitHub Actions и GitHub Pages.
 Демонстрационный сайт автономен: для его локальной сборки и просмотра не нужны сервер,
 VPN, Telegram, Google Drive, SQLite, OAuth, секреты или платные API. Интеграционный
 namespace `/integration/` наполняется ручным workflow из Google Drive PublicExport через
-GitHub OIDC/WIF без долгоживущих ключей.
+GitHub OIDC/WIF без долгоживущих ключей. Производственный namespace `/production/`
+отделён от синтетических данных собственным manifest и историей; до отдельного
+утверждения кандидата он публикуется только в явном пустом состоянии.
 
 - **Сайт:** https://romandemeniv.github.io/NewsDigest-v3/
 - **Репозиторий:** https://github.com/RomanDemeniv/NewsDigest-v3
 - **Workflow демо-сайта:** [.github/workflows/pages-synthetic.yml](.github/workflows/pages-synthetic.yml)
 - **Workflow импорта PublicExport:** [.github/workflows/import-public.yml](.github/workflows/import-public.yml)
+- **Workflow production:** [.github/workflows/import-production.yml](.github/workflows/import-production.yml)
 
-На всех страницах и во входных данных явно указано, что используются **синтетические
-данные**. Реальные приватные выпуски в этот репозиторий не входят.
+Демонстрационный корень и `/integration/` сохраняют явную маркировку синтетических
+данных. `/production/` такой маркировки не содержит; реальный выпуск публикуется только
+после отдельного утверждения конкретного кандидата по SHA-256.
 
 ## Что внутри
 
@@ -24,9 +28,9 @@ static/assets/                      CSS, JS и SVG-иллюстрации нап
 newsdigest_public/                  строгий JSON, проверка, рендер, сборка, verify dist,
                                     composite-сборка, импорт Drive и проверка изоляции
 tests/test_public_build.py          27 целевых тестов публичного контура
-tests/test_cloud_import.py          12 тестов composite и облачного импорта (без сети)
+tests/test_cloud_import.py          16 тестов composite и облачного импорта (без сети)
 build_site.py                       точка входа сборки одного namespace
-build_composite.py                  точка входа composite: демо-корень + /integration/
+build_composite.py                  точка входа composite: корень + /integration/ + /production/
 requirements.txt                    jsonschema
 .github/workflows/                  ручные workflow GitHub Actions → GitHub Pages
 ```
@@ -42,7 +46,7 @@ Workflow запускается **только вручную** через `work
 
 1. checkout и установку Python 3.12;
 2. установку `jsonschema` из `requirements.txt`;
-3. `python -m unittest discover -s tests -v` — все 39 тестов;
+3. `python -m unittest discover -s tests -v` — все 43 теста;
 4. получение manifest предыдущей публикации с уже опубликованного сайта;
 5. сборку `dist/` и отдельную проверку его состава;
 6. загрузку только `dist/` как Pages artifact;
@@ -66,9 +70,9 @@ Workflow запускается **только вручную** через `work
 Секреты, сервисные аккаунты и дополнительные подписки не требуются. Используется
 штатный `GITHUB_TOKEN`.
 
-### Composite-публикация и `/integration/`
+### Composite-публикация, `/integration/` и `/production/`
 
-GitHub Pages заменяет сайт целиком, поэтому публикуется единый артефакт из двух
+GitHub Pages заменяет сайт целиком, поэтому публикуется единый артефакт из трёх
 namespace:
 
 - `/` — существующий демонстрационный сайт (`data/editions/`, manifest
@@ -77,24 +81,32 @@ namespace:
 - `/integration/` — интеграционный namespace с синтетическим выпуском из Google Drive
   PublicExport, собственным manifest `integration/data/manifest.json` и явной
   маркировкой синтетических данных.
-- `/production/` — зарезервирован для будущих реальных выпусков. На этом этапе он не
-  собирается и не публикуется; появление `production/` в `dist/` отклоняется проверкой.
+- `/production/` — производственный namespace с независимым manifest
+  `production/data/manifest.json` и собственной историей. Он не содержит
+  демонстрационной маркировки. Пустой каталог production-выпусков допустим только до
+  первого выпуска: тогда manifest имеет `namespace: "production"`, `editions: []`,
+  `latest_date: null`, а страница показывает ожидание первого выпуска.
 
 Ручной workflow [import-public.yml](.github/workflows/import-public.yml):
 
 1. проходит тесты;
-2. получает доверенные manifest корня и `/integration/` с опубликованного сайта
-   (`data/manifest.json` обязан быть доступен; отсутствие
+2. получает доверенные manifest корня, `/integration/` и `/production/` с
+   опубликованного сайта (`data/manifest.json` и
+   `integration/data/manifest.json` обязаны быть доступны; отсутствие
    `integration/data/manifest.json` допускается только при явном
-   `bootstrap_integration=true` и только по HTTP 404);
+   `bootstrap_integration=true` и только по HTTP 404; production manifest должен
+   существовать, первичный пустой `/production/` публикуется отдельным workflow);
 3. получает короткоживущий токен service account через GitHub OIDC → Google STS →
    IAM Credentials с единственной областью `drive.readonly` (600 с, только в памяти
    job; долгоживущие ключи и OAuth-токен владельца не используются);
-4. полностью листингует PublicExport с пагинацией, отклоняя вложенные папки, лишние
-   файлы, неверный MIME/размер/SHA-256, неполный листинг и повторяющиеся страницы;
+4. полностью листингует PublicExport и ProductionPublicExport с пагинацией, отклоняя
+   вложенные папки, лишние файлы, неверный MIME/размер/SHA-256, неполный листинг и
+   повторяющиеся страницы; пустой production-источник допускается только при
+   сохранённом пустом manifest;
 5. скачивает только `public-YYYY-MM-DD-rNNN.json` и сверяет размер и SHA-256;
-6. проверяет фактическую изоляцию: чтение PublicExport разрешено, запись и изменение
-   запрещены, чтение Incoming/Review и других закрытых ресурсов запрещено (HTTP 403/404);
+6. проверяет фактическую изоляцию обоих public namespace: чтение разрешено, запись и
+   изменение запрещены, чтение Incoming/ProductionReview и других закрытых ресурсов
+   запрещено (HTTP 403/404);
 7. собирает composite с независимой историей каждого namespace и проверяет allow-list,
    manifest, SHA-256 данных и ссылки; при любой ошибке deploy не выполняется и
    предыдущий сайт сохраняется;
@@ -105,7 +117,10 @@ write` для сборки; `pages: write`, `id-token: write` для deploy), з
 actions и общую с demo-workflow группу `concurrency: pages` с `cancel-in-progress:
 false`. Несекретные идентификаторы заданы переменными репозитория:
 `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`, `PUBLIC_EXPORT_FOLDER_ID`,
-`OIDC_AUDIENCE`, `FORBIDDEN_DRIVE_IDS`.
+`PRODUCTION_PUBLIC_EXPORT_FOLDER_ID`, `OIDC_AUDIENCE`, `FORBIDDEN_DRIVE_IDS`,
+`PRODUCTION_FORBIDDEN_DRIVE_IDS`, `PRODUCTION_RELEASE_READY_MSK`.
+`PRODUCTION_RELEASE_READY_MSK` задаёт ожидаемое время готовности production-выпуска
+(по умолчанию `09:00` МСК); окончание редакционного окна остаётся `06:50` МСК.
 
 Параметры ручного запуска:
 
@@ -117,10 +132,28 @@ false`. Несекретные идентификаторы заданы пер�
 - `diagnostic_source_folder_id` и `diagnostic_drop_file` — только при `dry_run=true`:
   проверка отказа при недоступном/неполном источнике без изменения PublicExport.
 
-После появления `/integration/` workflow `pages-synthetic.yml` при публикации проверяет
-`/integration/data/manifest.json` и отказывается публиковать demo-only артефакт (HTTP 200),
-чтобы не удалить интеграционный namespace. Обновления сайта идут через `import-public.yml`,
-который сохраняет демонстрационный корень.
+После появления `/integration/` или `/production/` workflow `pages-synthetic.yml` при
+публикации проверяет оба manifest и отказывается публиковать demo-only артефакт, чтобы не
+удалить composite-namespace. Обновления сайта идут через `import-public.yml` или
+`import-production.yml`, которые сохраняют все три namespace.
+
+### Production-workflow и первый реальный выпуск
+
+Workflow [import-production.yml](.github/workflows/import-production.yml) запускается
+только вручную. Он использует отдельный OIDC-provider в существующем WIF pool и тот же
+service account с правом `drive.readonly`; provider ограничен точным
+`workflow_ref` production-workflow, `repository_id`, владельцем, веткой `main` и
+событием `workflow_dispatch`. Пилотный provider не изменяется.
+
+Первичная публикация пустого `/production/` выполняется с
+`bootstrap_production=true` только при HTTP 404 manifest и пустом
+ProductionPublicExport. После появления manifest обход истории запрещён. Реальный
+выпуск попадёт в ProductionPublicExport только после отдельного `publish` в закрытом
+Apps Script по утверждённому SHA-256 кандидата; затем production-workflow скачивает
+файл, сверяет `expected_sha256`, собирает composite и публикует его.
+
+В Production-workflow `expected_sha256` применяется к production PublicExport, а не к
+integration. Расписание и `auto` пока не включены.
 
 ### Первый и повторные запуски
 
@@ -174,6 +207,23 @@ python -m http.server 8765 --directory dist
 Код возврата `0` означает успех, `2` — сборка отклонена. Сборка не зависит от сети,
 времени запуска и случайных значений: одинаковые входные данные дают одинаковые байты.
 
+Composite-сборка запускается только с явными входами всех трёх namespace:
+
+```bash
+python build_composite.py \
+  --integration-input .import/integration \
+  --production-input .import/production \
+  --output dist \
+  --root-previous-manifest .publication/root-previous-manifest.json \
+  --integration-previous-manifest .publication/integration-previous-manifest.json \
+  --production-previous-manifest .publication/production-previous-manifest.json \
+  --production-release-ready-msk 09:00
+```
+
+Пустой каталог production-выпусков допустим до первого выпуска. После появления
+production-данных уменьшение архива, удаление даты или ревизии блокируются отдельной
+production-историей.
+
 ## Данные
 
 Три выпуска полностью синтетические: вымышленные организации, события и материалы
@@ -187,15 +237,25 @@ python -m http.server 8765 --directory dist
 manifest `integration/data/manifest.json`. Демонстрационные даты января 2027 года в него
 не попадают.
 
+Производственный namespace `/production/` до утверждения первого кандидата не содержит
+выпусков. Его manifest пуст (`namespace: "production"`, `editions: []`,
+`latest_date: null`), а страница показывает ожидание первого выпуска. Реальный выпуск
+`NewsDigest_2026-12-16` обрабатывается отдельно в закрытом Apps Script; его публичный
+кандидат и SHA-256 передаются на содержательную приёмку, после чего выполняется
+отдельный `publish`. До этого ProductionPublicExport остаётся пустым.
+
 На сайте работает: главная последнего выпуска, главное событие, основные события,
 короткие новости, фильтр по восьми направлениям, архив по датам, ссылки на источники,
 метрики, сущности, тенденции, календарь, ограничения аналитики, номер ревизии и
 переключатель темы. Без JavaScript контент и архив остаются доступны.
 
 Статус «Последний доступный выпуск» отделён от блока «Выпуск за сегодня».
-Дата и время МСК определяются в браузере; задержка показывается после 06:50 МСК,
-а до утреннего окна предыдущий выпуск не считается ошибкой. Клиентский скрипт не
-обращается к сети и не влияет на детерминированность сборки.
+В синтетических namespace дата и время МСК определяются в браузере, задержка
+показывается после 06:50 МСК. В `/production/` отдельно различаются окончание
+редакционного окна (06:50 МСК) и ожидаемое время готовности выпуска (по умолчанию
+09:00 МСК): до времени готовности предыдущий выпуск не считается задержкой. Время
+готовности задаётся `PRODUCTION_RELEASE_READY_MSK` и не может быть раньше 06:50.
+Клиентский скрипт не обращается к сети и не влияет на детерминированность сборки.
 
 ## Происхождение кода
 
@@ -214,9 +274,10 @@ manifest `integration/data/manifest.json`. Демонстрационные да
 
 ## Ограничения
 
-- Нет экспортёра из приватного Data Contract в PublicEdition и нет проверки
-  достоверности новостей. Доверенный экспортёр и семантическая проверка свободного
-  текста — обязательные условия перед реальными данными.
+- Закрытый production-экспортёр Apps Script существует отдельно от публичного
+  репозитория; в нём отключены `auto` и триггеры. Структурная проверка, схема и denylist
+  не гарантируют отсутствие чувствительного смысла в тексте: перед первым реальным
+  выпуском кандидат проходит содержательную приёмку владельцем.
 - Защита истории не является криптографической подписью manifest. Доверенность
   определяет источник предыдущего manifest; в облачном workflow это опубликованный
   `dist/`.

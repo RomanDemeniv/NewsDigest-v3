@@ -2,8 +2,8 @@ name: "NewsDigest v3 — импорт PublicExport (Google Drive → composite G
 
 # Только ручной запуск. Долгоживущие ключи и OAuth-токены владельца не используются:
 # GitHub OIDC → Google STS → IAM Credentials generateAccessToken (drive.readonly, 600 с).
-# Публикуется единый composite-артефакт: демо-корень + /integration/.
-# /production/ зарезервирован и этим workflow не собирается и не публикуется.
+# Публикуется единый composite-артефакт: демо-корень + /integration/ + /production/.
+# Production-источник читается только на чтение; history-защита ведётся отдельно.
 "on":
   workflow_dispatch:
     inputs:
@@ -43,8 +43,11 @@ env:
   GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
   GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
   PUBLIC_EXPORT_FOLDER_ID: ${{ vars.PUBLIC_EXPORT_FOLDER_ID }}
+  PRODUCTION_PUBLIC_EXPORT_FOLDER_ID: ${{ vars.PRODUCTION_PUBLIC_EXPORT_FOLDER_ID }}
   OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
   FORBIDDEN_DRIVE_IDS: ${{ vars.FORBIDDEN_DRIVE_IDS }}
+  PRODUCTION_FORBIDDEN_DRIVE_IDS: ${{ vars.PRODUCTION_FORBIDDEN_DRIVE_IDS }}
+  PRODUCTION_RELEASE_READY_MSK: ${{ vars.PRODUCTION_RELEASE_READY_MSK || '09:00' }}
 
 jobs:
   build:
@@ -122,6 +125,13 @@ jobs:
             exit 1
           fi
 
+          production_code="$(fetch_manifest "$base/production/data/manifest.json" .publication/production-previous-manifest.json)"
+          if [ "$production_code" != "200" ]; then
+            echo "::error::Production manifest недоступен (HTTP $production_code). Публикация composite без явного production manifest запрещена; первичный пустой /production/ публикуется отдельным import-production.yml."
+            exit 1
+          fi
+          echo "Доверенный production manifest получен: HTTP 200 (в том числе пустой до первого выпуска)."
+
       - name: Validate diagnostic inputs
         shell: bash
         env:
@@ -153,8 +163,16 @@ jobs:
             echo "::error::Не заданы обязательные переменные репозитория (PUBLIC_EXPORT_FOLDER_ID, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, OIDC_AUDIENCE)."
             exit 1
           fi
+          if [ -z "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" ] || [ -z "$PRODUCTION_FORBIDDEN_DRIVE_IDS" ]; then
+            echo "::error::Не заданы переменные production namespace (PRODUCTION_PUBLIC_EXPORT_FOLDER_ID, PRODUCTION_FORBIDDEN_DRIVE_IDS)."
+            exit 1
+          fi
+          if ! [[ "$PRODUCTION_RELEASE_READY_MSK" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            echo "::error::PRODUCTION_RELEASE_READY_MSK должен быть в формате HH:MM."
+            exit 1
+          fi
 
-      - name: Fetch PublicExport from Google Drive via OIDC and WIF
+      - name: Fetch PublicExport and ProductionPublicExport from Google Drive via OIDC and WIF
         shell: bash
         env:
           DIAG_FOLDER: ${{ inputs.diagnostic_source_folder_id }}
@@ -163,9 +181,10 @@ jobs:
         run: |
           set -euo pipefail
           folder="${DIAG_FOLDER:-$PUBLIC_EXPORT_FOLDER_ID}"
-          python -m newsdigest_public.drive_import --folder-id "$folder" --output .import/editions --expected-sha256 "$EXPECTED_SHA" --drop-file "$DIAG_DROP"
+          python -m newsdigest_public.drive_import --folder-id "$folder" --output .import/integration --expected-sha256 "$EXPECTED_SHA" --drop-file "$DIAG_DROP"
+          python -m newsdigest_public.drive_import --folder-id "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" --output .import/production --allow-empty
 
-      - name: Verify Drive least-privilege isolation
+      - name: Verify Drive least-privilege isolation for both public namespaces
         shell: bash
         run: |
           set -euo pipefail
@@ -174,6 +193,7 @@ jobs:
             exit 1
           fi
           python -m newsdigest_public.drive_isolation --folder-id "$PUBLIC_EXPORT_FOLDER_ID" --forbidden "$FORBIDDEN_DRIVE_IDS"
+          python -m newsdigest_public.drive_isolation --folder-id "$PRODUCTION_PUBLIC_EXPORT_FOLDER_ID" --forbidden "$PRODUCTION_FORBIDDEN_DRIVE_IDS" --allow-empty
 
       - name: Build composite site
         shell: bash
@@ -181,7 +201,7 @@ jobs:
           INTEGRATION_HAS_PREVIOUS: ${{ steps.history.outputs.integration_has_previous }}
         run: |
           set -euo pipefail
-          common=(--demo-input data/editions --integration-input .import/editions --output dist --root-previous-manifest .publication/root-previous-manifest.json)
+          common=(--demo-input data/editions --integration-input .import/integration --production-input .import/production --output dist --root-previous-manifest .publication/root-previous-manifest.json --production-previous-manifest .publication/production-previous-manifest.json --production-release-ready-msk "$PRODUCTION_RELEASE_READY_MSK")
           if [ "$INTEGRATION_HAS_PREVIOUS" = "true" ]; then
             python build_composite.py "${common[@]}" --integration-previous-manifest .publication/integration-previous-manifest.json
           else
@@ -201,12 +221,17 @@ jobs:
           integration_manifest = json.loads(
               (root / "integration/data/manifest.json").read_text(encoding="utf-8")
           )
+          production_manifest = json.loads(
+              (root / "production/data/manifest.json").read_text(encoding="utf-8")
+          )
           problems = verify_composite_dist(
               root,
               root_dates=[item["date"] for item in root_manifest["editions"]],
               root_active_files=[item["active_file"] for item in root_manifest["editions"]],
               integration_dates=[item["date"] for item in integration_manifest["editions"]],
               integration_active_files=[item["active_file"] for item in integration_manifest["editions"]],
+              production_dates=[item["date"] for item in production_manifest["editions"]],
+              production_active_files=[item["active_file"] for item in production_manifest["editions"]],
           )
           if problems:
               raise SystemExit("\n".join(problems))

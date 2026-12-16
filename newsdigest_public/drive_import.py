@@ -295,9 +295,17 @@ def list_public_export(
     raise DriveImportError(f"листинг PublicExport превысил лимит страниц ({max_pages})")
 
 
-def validate_listing(files: list[dict[str, Any]], folder_id: str) -> list[DriveFile]:
-    """Строго проверить состав PublicExport до скачивания."""
+def validate_listing(
+    files: list[dict[str, Any]], folder_id: str, *, allow_empty: bool = False
+) -> list[DriveFile]:
+    """Строго проверить состав PublicExport до скачивания.
+
+    Пустой production PublicExport разрешён только явным флагом allow_empty;
+    для integration и demo-путей поведение остаётся строгим.
+    """
     if not files:
+        if allow_empty:
+            return []
         raise DriveImportError("PublicExport пуст: публичных выпусков нет")
     if len(files) > MAX_FILES:
         raise DriveImportError(f"в PublicExport слишком много файлов (>{MAX_FILES})")
@@ -361,11 +369,18 @@ def download_editions(
     files: list[DriveFile],
     output_dir: Path,
     expected_sha256: str = "",
+    allow_empty: bool = False,
 ) -> list[DownloadedEdition]:
-    if not files:
-        raise DriveImportError("нет файлов для скачивания")
     if expected_sha256 and not SHA256_RE.match(expected_sha256):
         raise DriveImportError("expected_sha256 должен быть 64 hex-символами в нижнем регистре")
+    if not files:
+        if not allow_empty:
+            raise DriveImportError("нет файлов для скачивания")
+        if expected_sha256:
+            raise DriveImportError("expected_sha256 задан, но публичных файлов нет")
+        output_dir = Path(output_dir)
+        _prepare_output_dir(output_dir)
+        return []
     output_dir = Path(output_dir)
     _prepare_output_dir(output_dir)
     downloaded: list[DownloadedEdition] = []
@@ -406,6 +421,7 @@ def run_import(
     output_dir: Path,
     expected_sha256: str = "",
     drop_file: str = "",
+    allow_empty: bool = False,
     transport: Transport | None = None,
 ) -> list[DownloadedEdition]:
     if not DRIVE_ID_RE.match(folder_id):
@@ -415,7 +431,7 @@ def run_import(
     transport = transport or UrlLibTransport()
     token = acquire_drive_access_token(transport)
     raw_files = list_public_export(transport, access_token=token, folder_id=folder_id)
-    files = validate_listing(raw_files, folder_id)
+    files = validate_listing(raw_files, folder_id, allow_empty=allow_empty)
     if drop_file:
         if not any(item.name == drop_file for item in files):
             raise DriveImportError(f"диагностический drop_file не найден в листинге: {drop_file}")
@@ -428,6 +444,7 @@ def run_import(
         files=files,
         output_dir=output_dir,
         expected_sha256=expected_sha256,
+        allow_empty=allow_empty,
     )
 
 
@@ -442,6 +459,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-sha256", default="")
     parser.add_argument("--drop-file", default="")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="разрешить пустой production PublicExport (до первого выпуска)",
+    )
     return parser
 
 
@@ -453,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output,
             expected_sha256=args.expected_sha256,
             drop_file=args.drop_file,
+            allow_empty=args.allow_empty,
         )
     except DriveImportError as exc:
         print(f"Импорт PublicExport отклонён; публикация не выполняется. {exc}", file=sys.stderr)

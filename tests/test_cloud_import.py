@@ -111,6 +111,9 @@ class CompositeBuildTest(unittest.TestCase):
         self.integration_input.mkdir(mode=0o777)
         self.integration_date = "2026-12-14"
         self.write_integration(edition_for(self.integration_date, revision=1))
+        self.production_input = self.tmp / "production-input"
+        self.production_input.mkdir(mode=0o777)
+        self.production_date = "2026-12-16"
         self.composite = self.tmp / "dist"
         self.standalone = self.tmp / "standalone"
 
@@ -119,20 +122,27 @@ class CompositeBuildTest(unittest.TestCase):
         target.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return target
 
+    def write_production(self, data: dict) -> Path:
+        target = self.production_input / f"{data['edition']['public_id']}.json"
+        target.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return target
+
     def build_composite(self, **kwargs):
         return build_composite_site(
             demo_input_dir=PILOT_INPUT,
             integration_input_dir=self.integration_input,
+            production_input_dir=self.production_input,
             output_dir=self.composite,
             static_dir=STATIC_DIR,
             schema_path=SCHEMA_PATH,
             **kwargs,
         )
 
-    def manifests(self) -> tuple[dict, dict]:
+    def manifests(self) -> tuple[dict, dict, dict]:
         root = json.loads((self.composite / "data/manifest.json").read_text("utf-8"))
         integration = json.loads((self.composite / "integration/data/manifest.json").read_text("utf-8"))
-        return root, integration
+        production = json.loads((self.composite / "production/data/manifest.json").read_text("utf-8"))
+        return root, integration, production
 
     def test_composite_keeps_demo_bytes_and_independent_manifests(self) -> None:
         build_site(
@@ -149,14 +159,20 @@ class CompositeBuildTest(unittest.TestCase):
         root_in_composite = {
             name: digest
             for name, digest in composite_tree.items()
-            if not name.startswith("integration/")
+            if not name.startswith(("integration/", "production/"))
         }
         self.assertEqual(root_in_composite, root_standalone)
-        self.assertTrue(all(name.startswith("integration/") for name in composite_tree if name not in root_in_composite))
+        self.assertTrue(
+            all(
+                name.startswith(("integration/", "production/"))
+                for name in composite_tree
+                if name not in root_in_composite
+            )
+        )
         self.assertIn("integration/index.html", composite_tree)
-        self.assertFalse(any(name.startswith("production/") for name in composite_tree))
+        self.assertIn("production/index.html", composite_tree)
 
-        root_manifest, integration_manifest = self.manifests()
+        root_manifest, integration_manifest, production_manifest = self.manifests()
         self.assertEqual(
             [item["date"] for item in root_manifest["editions"]],
             ["2027-01-10", "2027-01-11"],
@@ -165,6 +181,9 @@ class CompositeBuildTest(unittest.TestCase):
             [item["date"] for item in integration_manifest["editions"]],
             [self.integration_date],
         )
+        self.assertEqual(production_manifest["editions"], [])
+        self.assertIsNone(production_manifest["latest_date"])
+        self.assertEqual(production_manifest["namespace"], "production")
         self.assertNotIn(self.integration_date, [item["date"] for item in root_manifest["editions"]])
         self.assertNotIn("2027-01-10", [item["date"] for item in integration_manifest["editions"]])
 
@@ -174,14 +193,21 @@ class CompositeBuildTest(unittest.TestCase):
             root_active_files=[item["active_file"] for item in root_manifest["editions"]],
             integration_dates=[item["date"] for item in integration_manifest["editions"]],
             integration_active_files=[item["active_file"] for item in integration_manifest["editions"]],
+            production_dates=[item["date"] for item in production_manifest["editions"]],
+            production_active_files=[item["active_file"] for item in production_manifest["editions"]],
         )
         self.assertEqual(problems, [])
-        # Synthetic marking remains on both namespaces.
+        # Synthetic marking remains on both synthetic namespaces and is absent in production.
         self.assertIn("Синтетические данные", (self.composite / "index.html").read_text("utf-8"))
         self.assertIn(
             "Синтетические данные",
             (self.composite / "integration/index.html").read_text("utf-8"),
         )
+        production_html = (self.composite / "production/index.html").read_text("utf-8")
+        self.assertIn("Первый выпуск ещё не опубликован", production_html)
+        self.assertNotIn("Синтетические данные", production_html)
+        self.assertNotIn("Демонстрационный прототип", production_html)
+        self.assertIn('data-dataset="production"', production_html)
 
     def test_root_manifest_cannot_be_used_as_integration_history(self) -> None:
         build_site(
@@ -199,7 +225,7 @@ class CompositeBuildTest(unittest.TestCase):
 
     def test_integration_history_blocks_removed_revision_and_keeps_previous_dist(self) -> None:
         self.build_composite()
-        root_before, integration_before = self.manifests()
+        root_before, integration_before, production_before = self.manifests()
         self.assertEqual([item["active_revision"] for item in integration_before["editions"]], [1])
 
         # Add r002 to integration input and rebuild using previously published manifests.
@@ -212,9 +238,11 @@ class CompositeBuildTest(unittest.TestCase):
         self.build_composite(
             root_previous_manifest=self.composite / "data/manifest.json",
             integration_previous_manifest=self.composite / "integration/data/manifest.json",
+            production_previous_manifest=self.composite / "production/data/manifest.json",
         )
-        root_after, integration_after = self.manifests()
+        root_after, integration_after, production_after = self.manifests()
         self.assertEqual(root_after, root_before)
+        self.assertEqual(production_after, production_before)
         self.assertEqual([item["active_revision"] for item in integration_after["editions"]], [2])
         self.assertIn(self.integration_date, [item["date"] for item in integration_after["editions"]])
 
@@ -225,40 +253,121 @@ class CompositeBuildTest(unittest.TestCase):
             self.build_composite(
                 root_previous_manifest=self.composite / "data/manifest.json",
                 integration_previous_manifest=self.composite / "integration/data/manifest.json",
+                production_previous_manifest=self.composite / "production/data/manifest.json",
             )
         # The earlier successful composite is preserved byte-for-byte.
         self.assertEqual(tree_digest(self.composite), tree_after_success)
 
-    def test_reserved_production_and_extra_files_rejected(self) -> None:
+    def test_extra_files_and_tampered_production_empty_manifest_rejected(self) -> None:
         self.build_composite()
-        root_manifest, integration_manifest = self.manifests()
+        root_manifest, integration_manifest, production_manifest = self.manifests()
         kwargs = {
             "root_dates": [item["date"] for item in root_manifest["editions"]],
             "root_active_files": [item["active_file"] for item in root_manifest["editions"]],
             "integration_dates": [item["date"] for item in integration_manifest["editions"]],
             "integration_active_files": [item["active_file"] for item in integration_manifest["editions"]],
+            "production_dates": [item["date"] for item in production_manifest["editions"]],
+            "production_active_files": [item["active_file"] for item in production_manifest["editions"]],
         }
         extra = self.composite / "extra.txt"
         extra.write_text("x", encoding="utf-8")
         self.assertTrue(any("неразрешённый файл" in item for item in verify_composite_dist(self.composite, **kwargs)))
         extra.unlink()
 
-        production = self.composite / "production"
-        production.mkdir()
-        (production / "index.html").write_text("x", encoding="utf-8")
+        production_manifest_path = self.composite / "production/data/manifest.json"
+        before = production_manifest_path.read_bytes()
+        tampered = json.loads(before.decode("utf-8"))
+        tampered["latest_date"] = "2026-12-16"
+        production_manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
         problems = verify_composite_dist(self.composite, **kwargs)
-        self.assertTrue(any("production" in item for item in problems))
-        shutil.rmtree(production)
+        self.assertTrue(any("latest_date" in item for item in problems))
+        production_manifest_path.write_bytes(before)
         self.assertEqual(verify_composite_dist(self.composite, **kwargs), [])
+
+    def test_production_namespace_renders_real_mode_and_history_is_independent(self) -> None:
+        self.build_composite()
+        self.build_composite(
+            production_previous_manifest=self.composite / "production/data/manifest.json"
+        )
+        production_manifest = json.loads(
+            (self.composite / "production/data/manifest.json").read_text("utf-8")
+        )
+        self.assertEqual(production_manifest["editions"], [])
+
+        self.write_production(edition_for(self.production_date, revision=1))
+        self.build_composite(
+            production_previous_manifest=self.composite / "production/data/manifest.json"
+        )
+        root_manifest, integration_manifest, production_manifest = self.manifests()
+        self.assertEqual(
+            [item["date"] for item in production_manifest["editions"]],
+            [self.production_date],
+        )
+        self.assertNotIn(self.production_date, [item["date"] for item in root_manifest["editions"]])
+        self.assertNotIn(
+            self.production_date,
+            [item["date"] for item in integration_manifest["editions"]],
+        )
+        production_html = (self.composite / "production/index.html").read_text("utf-8")
+        self.assertNotIn("Синтетические данные", production_html)
+        self.assertNotIn("Демонстрационный прототип", production_html)
+        self.assertIn("data-window-end=\"06:50\"", production_html)
+        self.assertIn("data-release-ready=\"09:00\"", production_html)
+        self.assertIn("Ожидаемое время готовности", production_html)
+        production_js = (self.composite / "production/assets/js/v3.js").read_text("utf-8")
+        self.assertIn("data-release-ready", production_js)
+        self.assertNotIn("синтетического", production_js)
+        production_css = (self.composite / "production/assets/css/v3.css").read_text("utf-8")
+        self.assertNotIn("синтетического", production_css)
+        for asset in (self.composite / "production/assets").rglob("*"):
+            if asset.is_file() and asset.suffix in (".js", ".css"):
+                self.assertNotIn("синтет", asset.read_text("utf-8").lower(), msg=str(asset))
+        problems = verify_composite_dist(
+            self.composite,
+            root_dates=[item["date"] for item in root_manifest["editions"]],
+            root_active_files=[item["active_file"] for item in root_manifest["editions"]],
+            integration_dates=[item["date"] for item in integration_manifest["editions"]],
+            integration_active_files=[item["active_file"] for item in integration_manifest["editions"]],
+            production_dates=[item["date"] for item in production_manifest["editions"]],
+            production_active_files=[item["active_file"] for item in production_manifest["editions"]],
+        )
+        self.assertEqual(problems, [])
+
+        # A production manifest cannot be used as root/integration history.
+        with self.assertRaises(BuildError):
+            self.build_composite(
+                root_previous_manifest=self.composite / "production/data/manifest.json"
+            )
+        tree_before = tree_digest(self.composite)
+        production_file = self.production_input / f"public-{self.production_date}-r001.json"
+        production_file.unlink()
+        with self.assertRaises(BuildError):
+            self.build_composite(
+                production_previous_manifest=self.composite / "production/data/manifest.json"
+            )
+        self.assertEqual(tree_digest(self.composite), tree_before)
+
+    def test_production_release_ready_time_is_configurable_and_validated(self) -> None:
+        self.write_production(edition_for(self.production_date, revision=1))
+        self.build_composite(production_release_ready_msk="10:15")
+        production_html = (self.composite / "production/index.html").read_text("utf-8")
+        self.assertIn("data-release-ready=\"10:15\"", production_html)
+        self.assertNotIn("Синтетические данные", production_html)
+        with self.assertRaises(BuildError):
+            self.build_composite(production_release_ready_msk="06:00")
+        with self.assertRaises(BuildError):
+            self.build_composite(production_release_ready_msk="25:00")
 
     def test_cross_namespace_link_and_tampered_manifest_detected(self) -> None:
         self.build_composite()
-        root_manifest, integration_manifest = self.manifests()
+        root_manifest, integration_manifest, production_manifest = self.manifests()
         kwargs = {
             "root_dates": [item["date"] for item in root_manifest["editions"]],
             "root_active_files": [item["active_file"] for item in root_manifest["editions"]],
             "integration_dates": [item["date"] for item in integration_manifest["editions"]],
             "integration_active_files": [item["active_file"] for item in integration_manifest["editions"]],
+            "production_dates": [item["date"] for item in production_manifest["editions"]],
+            "production_active_files": [item["active_file"] for item in production_manifest["editions"]],
         }
         root_index = self.composite / "index.html"
         original = root_index.read_text("utf-8")
@@ -357,6 +466,32 @@ class DriveImportTest(unittest.TestCase):
         for variant in variants:
             with self.assertRaises(DriveImportError, msg=str(variant.get("name"))):
                 validate_listing([variant], FOLDER_ID)
+
+    def test_empty_production_export_is_allowed_only_explicitly(self) -> None:
+        with self.assertRaises(DriveImportError):
+            validate_listing([], FOLDER_ID)
+        self.assertEqual(validate_listing([], FOLDER_ID, allow_empty=True), [])
+        output = self.tmp / "out-empty"
+        self.assertEqual(
+            download_editions(
+                FakeTransport(lambda *args: _json_response(500, {})),
+                access_token="t",
+                files=[],
+                output_dir=output,
+                allow_empty=True,
+            ),
+            [],
+        )
+        self.assertTrue(output.is_dir())
+        with self.assertRaises(DriveImportError):
+            download_editions(
+                FakeTransport(lambda *args: _json_response(500, {})),
+                access_token="t",
+                files=[],
+                output_dir=self.tmp / "out-empty-expected",
+                expected_sha256="0" * 64,
+                allow_empty=True,
+            )
 
     def test_download_checks_size_sha_and_expected_sha(self) -> None:
         content = b'{"synthetic": true}\n'
@@ -526,6 +661,28 @@ class DriveIsolationTest(unittest.TestCase):
         self.assertTrue(all(check["denied"] for check in report.forbidden_checks))
         self.assertTrue(all(probe["denied"] for probe in report.write_probes))
         self.assertFalse(report.folder_capabilities["canEdit"])
+
+    def test_isolation_accepts_empty_production_export_only_with_flag(self) -> None:
+        empty = _json_response(200, {"files": [], "incompleteSearch": False})
+        handler = self._handler({"_list": empty})
+        with mock.patch.dict(os.environ, AUTH_ENV, clear=False):
+            with self.assertRaises(DriveImportError):
+                run_isolation_checks(
+                    folder_id=FOLDER_ID,
+                    forbidden=self.forbidden,
+                    transport=FakeTransport(handler),
+                )
+        with mock.patch.dict(os.environ, AUTH_ENV, clear=False):
+            report = run_isolation_checks(
+                folder_id=FOLDER_ID,
+                forbidden=self.forbidden,
+                allow_empty=True,
+                transport=FakeTransport(handler),
+            )
+        self.assertEqual(report.problems, [])
+        self.assertEqual(report.public_file_count, 0)
+        self.assertTrue(all(check["denied"] for check in report.forbidden_checks))
+        self.assertTrue(all(probe["denied"] for probe in report.write_probes))
 
     def test_isolation_tolerates_acl_listing_403_for_reader(self) -> None:
         def forbidden_acl(method, url, headers, data):

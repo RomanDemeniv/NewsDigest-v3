@@ -128,6 +128,7 @@ def run_isolation_checks(
     *,
     folder_id: str,
     forbidden: dict[str, str],
+    allow_empty: bool = False,
     transport: Transport | None = None,
 ) -> IsolationReport:
     if not DRIVE_ID_RE.match(folder_id):
@@ -191,7 +192,7 @@ def run_isolation_checks(
     # ниже, а сам ACL PublicExport проверяется владельцем при настройке.
 
     raw_files = list_public_export(transport, access_token=token, folder_id=folder_id)
-    public_files = validate_listing(raw_files, folder_id)
+    public_files = validate_listing(raw_files, folder_id, allow_empty=allow_empty)
 
     file_checks: list[dict[str, Any]] = []
     for item in public_files:
@@ -301,6 +302,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--folder-id", default=os.environ.get("DRIVE_FOLDER_ID", ""))
     parser.add_argument("--forbidden", default=os.environ.get("FORBIDDEN_DRIVE_IDS", ""))
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="разрешить пустой production PublicExport до первого выпуска",
+    )
     return parser
 
 
@@ -308,7 +314,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         forbidden = _forbidden_ids(args.forbidden)
-        report = run_isolation_checks(folder_id=args.folder_id, forbidden=forbidden)
+        report = run_isolation_checks(
+            folder_id=args.folder_id,
+            forbidden=forbidden,
+            allow_empty=args.allow_empty,
+        )
     except DriveImportError as exc:
         print(f"Проверка изоляции Drive отклонена; публикация не выполняется. {exc}", file=sys.stderr)
         return 2

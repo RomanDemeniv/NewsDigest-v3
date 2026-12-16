@@ -17,9 +17,17 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .render import render_archive_page, render_edition_page, render_home
+from .render import (
+    DATASET_PRODUCTION,
+    DATASET_SYNTHETIC,
+    DATASETS,
+    render_archive_page,
+    render_edition_page,
+    render_home,
+)
 from .strict_json import StrictJSONError, canonical_bytes, parse
 from .validation import (
+    PUBLICATION_DEADLINE_MSK,
     PublicSchemaError,
     load_schema,
     parse_date,
@@ -30,6 +38,7 @@ from .verify import DIRECTION_FILES, STATIC_FILES, verify_dist
 
 FILE_RE = re.compile(r"^public-(?P<date>\d{4}-\d{2}-\d{2})-r(?P<revision>\d{3})\.json$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_TIME_RE = re.compile(r"^(?P<hours>[01][0-9]|2[0-3]):(?P<minutes>[0-5][0-9])$")
 MANIFEST_VERSION = "1.0"
 PUBLIC_SCHEMA_VERSION = "1.0"
 
@@ -48,6 +57,19 @@ class BuildError(RuntimeError):
             problems = [problems]
         self.problems = [str(problem) for problem in problems]
         super().__init__("; ".join(self.problems))
+
+
+def _validated_release_ready_msk(value: str) -> str:
+    match = _TIME_RE.match(value)
+    if match is None:
+        raise BuildError("время готовности выпуска должно быть в формате HH:MM")
+    ready_minutes = int(match.group("hours")) * 60 + int(match.group("minutes"))
+    window_minutes = (
+        PUBLICATION_DEADLINE_MSK.hour * 60 + PUBLICATION_DEADLINE_MSK.minute
+    )
+    if ready_minutes < window_minutes:
+        raise BuildError("время готовности выпуска не может быть раньше окончания редакционного окна")
+    return value
 
 
 @dataclass(frozen=True)
@@ -134,11 +156,15 @@ def _load_edition_file(path: Path, schema: dict) -> EditionFile:
     )
 
 
-def discover_editions(input_dir: Path, schema: dict) -> list[EditionFile]:
+def discover_editions(
+    input_dir: Path, schema: dict, *, allow_empty: bool = False
+) -> list[EditionFile]:
     if not input_dir.is_dir():
         raise BuildError(f"каталог публичных выпусков не найден: {input_dir}")
     entries = sorted(input_dir.iterdir(), key=lambda entry: entry.name)
     if not entries:
+        if allow_empty:
+            return []
         raise BuildError(f"в каталоге нет публичных выпусков: {input_dir}")
     files: list[EditionFile] = []
     for entry in entries:
@@ -150,7 +176,9 @@ def discover_editions(input_dir: Path, schema: dict) -> list[EditionFile]:
     return files
 
 
-def group_editions(files: list[EditionFile]) -> list[ActiveEdition]:
+def group_editions(
+    files: list[EditionFile], *, allow_empty: bool = False
+) -> list[ActiveEdition]:
     problems: list[str] = []
     by_date: dict[str, list[EditionFile]] = {}
     for item in files:
@@ -203,6 +231,8 @@ def group_editions(files: list[EditionFile]) -> list[ActiveEdition]:
     if problems:
         raise BuildError(problems)
     if not active:
+        if allow_empty:
+            return []
         raise BuildError("нет активных публичных выпусков")
     return sorted(active, key=lambda item: item.date, reverse=True)
 
@@ -219,7 +249,9 @@ def _guard_output(output_dir: Path, input_dir: Path, static_dir: Path, schema_pa
         raise BuildError(f"путь результатов занят не каталогом: {output_dir}")
 
 
-def _copy_static(staging: Path, static_dir: Path) -> list[str]:
+def _copy_static(
+    staging: Path, static_dir: Path, *, dataset: str = DATASET_SYNTHETIC
+) -> list[str]:
     copied: list[str] = []
     for relative in (*STATIC_FILES, *DIRECTION_FILES):
         source = static_dir / relative
@@ -229,10 +261,24 @@ def _copy_static(staging: Path, static_dir: Path) -> list[str]:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
         copied.append(relative)
+    if dataset == DATASET_PRODUCTION:
+        for source_relative, target_relative in (
+            ("assets/js/v3-production.js", "assets/js/v3.js"),
+            ("assets/css/v3-production.css", "assets/css/v3.css"),
+        ):
+            production_source = static_dir / source_relative
+            if production_source.is_symlink() or not production_source.is_file():
+                raise BuildError(f"отсутствует production-вариант {source_relative}")
+            shutil.copyfile(production_source, staging / target_relative)
     return copied
 
 
-def _manifest(active_desc: list[ActiveEdition]) -> dict:
+def _manifest(
+    active_desc: list[ActiveEdition],
+    *,
+    namespace: str | None = None,
+    allow_empty: bool = False,
+) -> dict:
     editions = []
     for item in sorted(active_desc, key=lambda edition: edition.date):
         editions.append(
@@ -254,29 +300,50 @@ def _manifest(active_desc: list[ActiveEdition]) -> dict:
                 ],
             }
         )
-    return {
+    if not active_desc and not allow_empty:
+        raise BuildError("manifest не может быть пустым")
+    manifest = {
         "manifest_schema_version": MANIFEST_VERSION,
         "public_schema_version": PUBLIC_SCHEMA_VERSION,
-        "latest_date": active_desc[0].date,
+        "latest_date": active_desc[0].date if active_desc else None,
         "editions": editions,
     }
+    if namespace is not None:
+        manifest["namespace"] = namespace
+    return manifest
 
 
 def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _manifest_problems(manifest: dict) -> list[str]:
+def _manifest_problems(
+    manifest: dict,
+    *,
+    allow_empty: bool = False,
+    namespace: str | None = None,
+) -> list[str]:
     problems: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["manifest: должен быть объектом"]
     if manifest.get("manifest_schema_version") != MANIFEST_VERSION:
         problems.append("manifest: неподдерживаемая или отсутствующая версия manifest_schema_version")
     if manifest.get("public_schema_version") != PUBLIC_SCHEMA_VERSION:
         problems.append("manifest: неподдерживаемая или отсутствующая версия public_schema_version")
 
+    manifest_namespace = manifest.get("namespace")
+    if namespace is None:
+        if "namespace" in manifest:
+            problems.append("manifest: неожиданное поле namespace для этого namespace")
+    elif manifest_namespace != namespace:
+        problems.append(f"manifest: namespace должен быть {namespace!r}")
+
     editions = manifest.get("editions")
-    if not isinstance(editions, list) or not editions:
-        problems.append("manifest: editions должен быть непустым массивом")
+    if not isinstance(editions, list):
+        problems.append("manifest: editions должен быть массивом")
         editions = []
+    elif not editions and not allow_empty:
+        problems.append("manifest: editions должен быть непустым массивом")
 
     dates: list[str] = []
     for index, item in enumerate(editions):
@@ -375,7 +442,10 @@ def _manifest_problems(manifest: dict) -> list[str]:
         if dates != sorted(dates) or len(dates) != len(set(dates)):
             problems.append("manifest: editions должны иметь уникальные даты по возрастанию")
     latest_date = manifest.get("latest_date")
-    if not isinstance(latest_date, str) or not latest_date:
+    if allow_empty and isinstance(manifest.get("editions"), list) and len(manifest.get("editions")) == 0:
+        if latest_date is not None:
+            problems.append("manifest: пустой manifest должен иметь latest_date=null")
+    elif not isinstance(latest_date, str) or not latest_date:
         problems.append("manifest: отсутствует latest_date")
     elif dates and latest_date != max(dates):
         problems.append("manifest: latest_date не совпадает с последней датой")
@@ -383,7 +453,9 @@ def _manifest_problems(manifest: dict) -> list[str]:
     return problems
 
 
-def _load_previous_manifest(path: Path) -> dict:
+def _load_previous_manifest(
+    path: Path, *, allow_empty: bool = False, namespace: str | None = None
+) -> dict:
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -392,7 +464,9 @@ def _load_previous_manifest(path: Path) -> dict:
         document = parse(raw)
     except StrictJSONError as exc:
         raise BuildError(f"предыдущий manifest повреждён ({path}): {exc.message}") from exc
-    problems = _manifest_problems(document.data)
+    problems = _manifest_problems(
+        document.data, allow_empty=allow_empty, namespace=namespace
+    )
     if problems:
         raise BuildError([f"предыдущий manifest повреждён ({path}): {problem}" for problem in problems])
     return document.data
@@ -457,9 +531,15 @@ def _history_problems(previous: dict, current: dict) -> list[str]:
 
 
 def _write_output(
-    staging: Path, active_desc: list[ActiveEdition], static_dir: Path, manifest: dict
+    staging: Path,
+    active_desc: list[ActiveEdition],
+    static_dir: Path,
+    manifest: dict,
+    *,
+    dataset: str = DATASET_SYNTHETIC,
+    release_ready_msk: str = "09:00",
 ) -> None:
-    _copy_static(staging, static_dir)
+    _copy_static(staging, static_dir, dataset=dataset)
     edition_dicts = [item.data for item in active_desc]
     data_editions = staging / "data" / "editions"
     data_editions.mkdir(parents=True, exist_ok=True)
@@ -473,17 +553,30 @@ def _write_output(
     )
 
     (staging / "index.html").write_text(
-        render_home(edition_dicts), encoding="utf-8", newline="\n"
+        render_home(
+            edition_dicts,
+            dataset=dataset,
+            release_ready_msk=release_ready_msk,
+        ),
+        encoding="utf-8",
+        newline="\n",
     )
     (staging / "archive").mkdir()
     (staging / "archive" / "index.html").write_text(
-        render_archive_page(edition_dicts), encoding="utf-8", newline="\n"
+        render_archive_page(edition_dicts, dataset=dataset), encoding="utf-8", newline="\n"
     )
     for item in active_desc:
         target = staging / "editions" / item.date / "index.html"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            render_edition_page(item.data, edition_dicts), encoding="utf-8", newline="\n"
+            render_edition_page(
+                item.data,
+                edition_dicts,
+                dataset=dataset,
+                release_ready_msk=release_ready_msk,
+            ),
+            encoding="utf-8",
+            newline="\n",
         )
 
 
@@ -509,26 +602,41 @@ def build_site(
     static_dir: Path = DEFAULT_STATIC,
     schema_path: Path = DEFAULT_SCHEMA,
     previous_manifest: Path | None = None,
+    dataset: str = DATASET_SYNTHETIC,
+    namespace: str | None = None,
+    allow_empty: bool = False,
+    release_ready_msk: str = "09:00",
 ) -> BuildResult:
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
     static_dir = Path(static_dir)
     schema_path = Path(schema_path)
 
+    if dataset not in DATASETS:
+        raise BuildError(f"неизвестный dataset: {dataset}")
+    if dataset == DATASET_PRODUCTION:
+        if namespace != DATASET_PRODUCTION:
+            raise BuildError("production-сборка требует namespace='production'")
+    elif namespace is not None:
+        raise BuildError("namespace допустим только для production-сборки")
+    release_ready_msk = _validated_release_ready_msk(release_ready_msk)
+
     try:
         schema = load_schema(schema_path)
     except PublicSchemaError as exc:
         raise BuildError(str(exc)) from exc
     _guard_output(output_dir, input_dir, static_dir, schema_path)
-    files = discover_editions(input_dir, schema)
-    active_desc = group_editions(files)
+    files = discover_editions(input_dir, schema, allow_empty=allow_empty)
+    active_desc = group_editions(files, allow_empty=allow_empty)
 
-    manifest = _manifest(active_desc)
+    manifest = _manifest(active_desc, namespace=namespace, allow_empty=allow_empty)
     previous_path = _previous_manifest_path(
         output_dir, Path(previous_manifest) if previous_manifest is not None else None
     )
     if previous_path is not None:
-        previous = _load_previous_manifest(previous_path)
+        previous = _load_previous_manifest(
+            previous_path, allow_empty=allow_empty, namespace=namespace
+        )
         history_problems = _history_problems(previous, manifest)
         if history_problems:
             raise BuildError(history_problems)
@@ -538,7 +646,14 @@ def build_site(
     staging = output_dir.parent / f".{output_dir.name}.staging-{uuid.uuid4().hex}"
     try:
         staging.mkdir()
-        _write_output(staging, active_desc, static_dir, manifest)
+        _write_output(
+            staging,
+            active_desc,
+            static_dir,
+            manifest,
+            dataset=dataset,
+            release_ready_msk=release_ready_msk,
+        )
         problems = verify_dist(
             staging,
             dates=[item.date for item in active_desc],

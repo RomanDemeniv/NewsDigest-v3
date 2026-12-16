@@ -68,6 +68,19 @@ KIND_LABELS = {
 }
 PRIORITY_CLASS = {"headline": "lead", "main": "main", "brief": "brief"}
 
+DATASET_SYNTHETIC = "synthetic"
+DATASET_PRODUCTION = "production"
+DATASETS = (DATASET_SYNTHETIC, DATASET_PRODUCTION)
+
+_DATASET_BADGE = (
+    '    <span class="dataset-badge" title="Демонстрационный набор данных">'
+    "Синтетические данные</span>\n"
+)
+_PRODUCTION_FOOTER_TEXT = (
+    "NewsDigest — ежедневная аналитическая сводка важных мировых событий. "
+    "Публичные выпуски проходят редакционную проверку."
+)
+
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _QUARTER_RE = re.compile(r"^(?P<year>\d{4})-Q(?P<quarter>[1-4])$")
 _MONTH_RE = re.compile(r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])$")
@@ -132,6 +145,24 @@ _FOOTER_TEMPLATE = """<footer class="site-footer">
     </div>
   </div>
 </footer>"""
+
+
+def _masthead_html(root: str, dataset: str) -> str:
+    markup = _MASTHEAD_TEMPLATE.replace("{root}", root)
+    if dataset == DATASET_PRODUCTION:
+        markup = markup.replace(_DATASET_BADGE, "")
+    return markup
+
+
+def _footer_html(root: str, dataset: str) -> str:
+    markup = _FOOTER_TEMPLATE.replace("{root}", root)
+    if dataset == DATASET_PRODUCTION:
+        markup = markup.replace(
+            "NewsDigest — демонстрационный прототип публичного портала на синтетических данных. "
+            "Это не реальная новостная публикация.",
+            _PRODUCTION_FOOTER_TEXT,
+        )
+    return markup
 
 
 # --------------------------------------------------------------------------- утилиты
@@ -249,7 +280,16 @@ def _description(edition: dict) -> str:
 # --------------------------------------------------------------------------- страница
 
 
-def _page_shell(*, root: str, title: str, description: str, body: str) -> str:
+def _page_shell(
+    *,
+    root: str,
+    title: str,
+    description: str,
+    body: str,
+    dataset: str = DATASET_SYNTHETIC,
+) -> str:
+    if dataset not in DATASETS:
+        raise ValueError(f"неизвестный dataset: {dataset}")
     return (
         "<!DOCTYPE html>\n"
         '<html lang="ru" data-theme="dark">\n'
@@ -258,7 +298,7 @@ def _page_shell(*, root: str, title: str, description: str, body: str) -> str:
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '  <meta name="color-scheme" content="dark light">\n'
         '  <meta name="theme-color" content="#101318">\n'
-        '  <meta name="newsdigest-dataset" content="synthetic">\n'
+        f'  <meta name="newsdigest-dataset" content="{dataset}">\n'
         f'  <meta name="description" content="{esc(description)}">\n'
         f"  <title>{esc(title)}</title>\n"
         f'  <link rel="stylesheet" href="{root}assets/css/main.css">\n'
@@ -268,13 +308,13 @@ def _page_shell(*, root: str, title: str, description: str, body: str) -> str:
         + f'  <script src="{root}assets/js/site.js" defer></script>\n'
         + f'  <script src="{root}assets/js/v3.js" defer></script>\n'
         "</head>\n"
-        '<body data-dataset="synthetic">\n'
+        f'<body data-dataset="{dataset}">\n'
         '<a class="skip-link" href="#main">Перейти к содержанию</a>\n'
-        + _MASTHEAD_TEMPLATE.replace("{root}", root)
+        + _masthead_html(root, dataset)
         + '\n<main id="main">\n'
         + body
         + "\n</main>\n"
-        + _FOOTER_TEMPLATE.replace("{root}", root)
+        + _footer_html(root, dataset)
         + "\n</body>\n</html>\n"
     )
 
@@ -282,8 +322,31 @@ def _page_shell(*, root: str, title: str, description: str, body: str) -> str:
 # --------------------------------------------------------------------------- выпуск
 
 
-def _freshness_section(latest_date: str) -> str:
+def _freshness_section(
+    latest_date: str,
+    *,
+    dataset: str = DATASET_SYNTHETIC,
+    release_ready_msk: str = "09:00",
+) -> str:
     deadline = PUBLICATION_DEADLINE_MSK.strftime("%H:%M")
+    if dataset == DATASET_PRODUCTION:
+        return (
+            '<section class="freshness" data-freshness '
+            f'data-latest-date="{esc(latest_date)}" data-window-end="{esc(deadline)}" '
+            f'data-release-ready="{esc(release_ready_msk)}" '
+            'aria-labelledby="freshness-title">\n'
+            '  <div class="freshness-head">\n'
+            '    <h2 id="freshness-title">Выпуск за сегодня</h2>\n'
+            '    <span class="pill pill--unknown" data-freshness-state>Проверяется в браузере</span>\n'
+            "  </div>\n"
+            '  <p class="section-note" data-freshness-note>'
+            f'Последний доступный выпуск — {esc(format_date(latest_date))}. '
+            f'Ожидаемое время готовности выпуска — {esc(release_ready_msk)} МСК; редакционное окно '
+            f'заканчивается в {esc(deadline)} МСК. Задержка определяется после времени готовности. '
+            "Статус рассчитывается по текущей дате и времени МСК в браузере; "
+            "на детерминированность сборки это не влияет.</p>\n"
+            "</section>"
+        )
     return (
         '<section class="freshness" data-freshness '
         f'data-latest-date="{esc(latest_date)}" data-deadline="{esc(deadline)}" '
@@ -300,7 +363,14 @@ def _freshness_section(latest_date: str) -> str:
     )
 
 
-def _issue_head(edition: dict, *, root: str, is_latest: bool, permalink_href: str | None) -> str:
+def _issue_head(
+    edition: dict,
+    *,
+    root: str,
+    is_latest: bool,
+    permalink_href: str | None,
+    dataset: str = DATASET_SYNTHETIC,
+) -> str:
     meta = edition["edition"]
     publication = edition["publication"]
     date = meta["date"]
@@ -323,11 +393,16 @@ def _issue_head(edition: dict, *, root: str, is_latest: bool, permalink_href: st
         if permalink_href is not None
         else ""
     )
+    banner = (
+        '  <p class="preview-banner">Демонстрационный прототип на синтетических данных. '
+        "Это не реальная новостная публикация.</p>\n"
+        if dataset == DATASET_SYNTHETIC
+        else ""
+    )
     return (
         '<header class="issue-head">\n'
         + back
-        + '  <p class="preview-banner">Демонстрационный прототип на синтетических данных. '
-        "Это не реальная новостная публикация.</p>\n"
+        + banner
         + f'  <h1 class="issue-title">Выпуск от {esc(format_date(date))}</h1>\n'
         + '  <div class="issue-facts">\n'
         + f'    <p><span class="label">Статус</span><span class="pill {status_class}">{status}</span></p>\n'
@@ -774,14 +849,28 @@ def render_issue(
     editions: list[dict],
     permalink_href: str | None = None,
     include_archive: bool = False,
+    dataset: str = DATASET_SYNTHETIC,
+    release_ready_msk: str = "09:00",
 ) -> str:
     date = edition["edition"]["date"]
     is_latest = date == editions[0]["edition"]["date"]
     events = edition.get("events", [])
     parts = [
         '<article class="wrap issue">',
-        _issue_head(edition, root=root, is_latest=is_latest, permalink_href=permalink_href),
-        _freshness_section(date) if is_latest else "",
+        _issue_head(
+            edition,
+            root=root,
+            is_latest=is_latest,
+            permalink_href=permalink_href,
+            dataset=dataset,
+        ),
+        _freshness_section(
+            date,
+            dataset=dataset,
+            release_ready_msk=release_ready_msk,
+        )
+        if is_latest
+        else "",
         _day_picture(edition),
         _topic_filter(events),
     ]
@@ -807,7 +896,39 @@ def render_issue(
     return "\n".join(part for part in parts if part)
 
 
-def render_home(editions: list[dict]) -> str:
+def _render_empty_production_home() -> str:
+    body = (
+        '<section class="wrap issue" aria-labelledby="production-empty-title">\n'
+        '  <header class="issue-head">\n'
+        '    <h1 class="issue-title" id="production-empty-title">Производственные выпуски NewsDigest</h1>\n'
+        '    <p class="archive-lead">Первый выпуск ещё не опубликован. '
+        "Страница будет обновлена после проверки и публикации первого выпуска.</p>\n"
+        "  </header>\n"
+        '  <div class="notice notice--accent">\n'
+        '    <h2>Ожидание первого выпуска</h2>\n'
+        "    <p>Данные ещё не опубликованы.</p>\n"
+        "  </div>\n"
+        "</section>"
+    )
+    return _page_shell(
+        root="",
+        title="NewsDigest — производственные выпуски",
+        description="Производственные публичные выпуски NewsDigest. Первый выпуск ещё не опубликован.",
+        body=body,
+        dataset=DATASET_PRODUCTION,
+    )
+
+
+def render_home(
+    editions: list[dict],
+    *,
+    dataset: str = DATASET_SYNTHETIC,
+    release_ready_msk: str = "09:00",
+) -> str:
+    if not editions:
+        if dataset != DATASET_PRODUCTION:
+            raise ValueError("пустой публичный набор допустим только для production")
+        return _render_empty_production_home()
     latest = editions[0]
     date = latest["edition"]["date"]
     body = render_issue(
@@ -816,27 +937,48 @@ def render_home(editions: list[dict]) -> str:
         editions=editions,
         permalink_href=f"editions/{date}/index.html",
         include_archive=True,
+        dataset=dataset,
+        release_ready_msk=release_ready_msk,
     )
     return _page_shell(
         root="",
         title=f"NewsDigest — выпуск от {format_date(date)}",
         description=_description(latest),
         body=body,
+        dataset=dataset,
     )
 
 
-def render_edition_page(edition: dict, editions: list[dict]) -> str:
+def render_edition_page(
+    edition: dict,
+    editions: list[dict],
+    *,
+    dataset: str = DATASET_SYNTHETIC,
+    release_ready_msk: str = "09:00",
+) -> str:
     date = edition["edition"]["date"]
-    body = render_issue(edition, root="../../", editions=editions, permalink_href=None)
+    body = render_issue(
+        edition,
+        root="../../",
+        editions=editions,
+        permalink_href=None,
+        dataset=dataset,
+        release_ready_msk=release_ready_msk,
+    )
     return _page_shell(
         root="../../",
         title=f"Выпуск от {format_date(date)} — NewsDigest",
         description=_description(edition),
         body=body,
+        dataset=dataset,
     )
 
 
-def render_archive_page(editions: list[dict]) -> str:
+def render_archive_page(
+    editions: list[dict],
+    *,
+    dataset: str = DATASET_SYNTHETIC,
+) -> str:
     root = "../"
     options = "".join(
         f'<option value="{root}editions/{edition["edition"]["date"]}/index.html">'
@@ -858,13 +1000,23 @@ def render_archive_page(editions: list[dict]) -> str:
             )
         )
     count = len(editions)
+    banner = (
+        '    <p class="preview-banner">Демонстрационный прототип на синтетических данных. '
+        "Это не реальная новостная публикация.</p>\n"
+        if dataset == DATASET_SYNTHETIC
+        else ""
+    )
+    empty_notice = (
+        '  <div class="notice notice--accent"><p>Производственные выпуски ещё не опубликованы.</p></div>\n'
+        if dataset == DATASET_PRODUCTION and count == 0
+        else ""
+    )
     body = (
         '<div class="wrap archive-page">\n'
         "  <header class=\"archive-head\">\n"
         f'    <a class="archive-back" href="{root}index.html">← На главную</a>\n'
-        '    <p class="preview-banner">Демонстрационный прототип на синтетических данных. '
-        "Это не реальная новостная публикация.</p>\n"
-        "    <h1>Архив выпусков</h1>\n"
+        + banner
+        + "    <h1>Архив выпусков</h1>\n"
         f'    <p class="archive-lead">{count} {plural(count, "выпуск", "выпуска", "выпусков")} по датам. '
         "Новые выпуски сверху. Для каждой даты показана активная ревизия.</p>\n"
         '    <div class="archive-picker">\n'
@@ -876,7 +1028,8 @@ def render_archive_page(editions: list[dict]) -> str:
         "      <noscript><span class=\"archive-picker-note\">Выберите выпуск из списка ниже.</span></noscript>\n"
         "    </div>\n"
         "  </header>\n"
-        '  <ol class="archive">\n    '
+        + empty_notice
+        + '  <ol class="archive">\n    '
         + "\n    ".join(items)
         + "\n  </ol>\n"
         "</div>"
@@ -886,4 +1039,5 @@ def render_archive_page(editions: list[dict]) -> str:
         title="Архив выпусков — NewsDigest",
         description="Архив публичных выпусков NewsDigest по датам.",
         body=body,
+        dataset=dataset,
     )

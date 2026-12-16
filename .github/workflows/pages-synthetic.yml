@@ -50,31 +50,34 @@ jobs:
         id: pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
 
-      - name: Refuse demo-only publication when integration namespace exists
+      - name: Refuse demo-only publication when composite namespaces exist
         shell: bash
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: |
           set -euo pipefail
-          url="${PAGES_URL%/}/integration/data/manifest.json"
-          code="$(curl -sS -L --connect-timeout 20 --max-time 60 \
-            -o /dev/null -w '%{http_code}' "$url" || true)"
-          if [ -z "$code" ]; then
-            code="000"
-          fi
-          case "$code" in
-            404)
-              echo "Интеграционный namespace отсутствует (HTTP 404): demo-only публикация разрешена."
-              ;;
-            200)
-              echo "::error::Опубликован /integration/data/manifest.json. Demo-only workflow не должен перезаписывать composite-сайт; используйте import-public.yml."
-              exit 1
-              ;;
-            *)
-              echo "::error::Не удалось проверить наличие integration namespace (HTTP $code). Публикация запрещена."
-              exit 1
-              ;;
-          esac
+          for namespace_path in integration/data/manifest.json production/data/manifest.json; do
+            url="${PAGES_URL%/}/${namespace_path}"
+            code="$(curl -sS -L --connect-timeout 20 --max-time 60 \
+              -o /dev/null -w '%{http_code}' "$url" || true)"
+            if [ -z "$code" ]; then
+              code="000"
+            fi
+            case "$code" in
+              404)
+                echo "/${namespace_path} отсутствует (HTTP 404)."
+                ;;
+              200)
+                echo "::error::Опубликован /${namespace_path}. Demo-only workflow не должен перезаписывать composite-сайт; используйте import-public.yml или import-production.yml."
+                exit 1
+                ;;
+              *)
+                echo "::error::Не удалось проверить наличие /${namespace_path} (HTTP $code). Публикация запрещена."
+                exit 1
+                ;;
+            esac
+          done
+          echo "Composite-namespace не обнаружены: demo-only публикация разрешена."
 
       - name: Restore trusted manifest of previous publication
         id: history

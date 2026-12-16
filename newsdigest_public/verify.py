@@ -33,8 +33,8 @@ STATIC_FILES = (
 DIRECTION_FILES = tuple(f"assets/img/directions/{filename}" for _, _, filename in TOPICS)
 
 INTEGRATION_MOUNT = "integration"
-RESERVED_PRODUCTION_MOUNT = "production"
-COMPOSITE_MOUNTS = ("", f"{INTEGRATION_MOUNT}/")
+PRODUCTION_MOUNT = "production"
+COMPOSITE_MOUNTS = ("", f"{INTEGRATION_MOUNT}/", f"{PRODUCTION_MOUNT}/")
 
 
 class _PageParser(HTMLParser):
@@ -193,6 +193,9 @@ def _verify_namespace_manifest(
     label: str,
     dates: list[str],
     active_files: list[str],
+    *,
+    expected_namespace: str | None = None,
+    allow_empty: bool = False,
 ) -> list[str]:
     """Проверить manifest namespace и SHA-256 активных файлов его данных."""
     problems: list[str] = []
@@ -206,9 +209,21 @@ def _verify_namespace_manifest(
     manifest = document.data
     if not isinstance(manifest, dict):
         return [f"{label}: manifest должен быть объектом"]
+
+    manifest_namespace = manifest.get("namespace")
+    if expected_namespace is None:
+        if "namespace" in manifest:
+            problems.append(f"{label}: неожиданное поле namespace в manifest")
+    elif manifest_namespace != expected_namespace:
+        problems.append(f"{label}: namespace manifest должен быть {expected_namespace!r}")
+
     editions = manifest.get("editions")
-    if not isinstance(editions, list) or not editions:
-        return [f"{label}: manifest не содержит editions"]
+    if not isinstance(editions, list):
+        return problems + [f"{label}: manifest не содержит массив editions"]
+    if not editions and not allow_empty:
+        return problems + [f"{label}: manifest не содержит editions"]
+    if not editions and manifest.get("latest_date") is not None:
+        problems.append(f"{label}: пустой manifest должен иметь latest_date=null")
 
     namespace_prefix = manifest_relative[: -len("data/manifest.json")]
     manifest_dates: list[str] = []
@@ -254,12 +269,14 @@ def verify_composite_dist(
     root_active_files: list[str],
     integration_dates: list[str],
     integration_active_files: list[str],
+    production_dates: list[str] | None = None,
+    production_active_files: list[str] | None = None,
 ) -> list[str]:
-    """Проверить composite dist: демо-корень + независимый /integration/.
+    """Проверить composite dist: корень + независимые /integration/ и /production/.
 
-    - допускается только объединение allow-list корня и ``integration/``;
-    - ``production/`` зарезервирован и не должен присутствовать;
+    - допускается только объединение allow-list трёх namespace;
     - manifests namespace независимы и совпадают с ожидаемым составом;
+    - production может находиться в явном пустом состоянии (без выпусков);
     - SHA-256 активных данных совпадает с manifest;
     - локальные ссылки не пересекают границу namespace.
     """
@@ -267,26 +284,34 @@ def verify_composite_dist(
     if not dist_dir.is_dir():
         return [f"dist не является каталогом: {dist_dir}"]
 
+    production_dates = list(production_dates or [])
+    production_active_files = list(production_active_files or [])
+
     root_allowed = _allowed_files(root_dates, root_active_files)
     integration_allowed = {
         f"{INTEGRATION_MOUNT}/{path}"
         for path in _allowed_files(integration_dates, integration_active_files)
     }
-    overlap = sorted(root_allowed & integration_allowed)
-    for path in overlap:
-        problems.append(f"allow-list namespace пересекается: {path}")
-    allowed = root_allowed | integration_allowed
+    production_allowed = {
+        f"{PRODUCTION_MOUNT}/{path}"
+        for path in _allowed_files(production_dates, production_active_files)
+    }
+    namespaces = (
+        ("root", root_allowed),
+        ("integration", integration_allowed),
+        ("production", production_allowed),
+    )
+    for index, (name_a, allowed_a) in enumerate(namespaces):
+        for name_b, allowed_b in namespaces[index + 1 :]:
+            for path in sorted(allowed_a & allowed_b):
+                problems.append(
+                    f"allow-list namespace пересекается ({name_a}/{name_b}): {path}"
+                )
+    allowed = root_allowed | integration_allowed | production_allowed
 
     actual, collect_problems = _collect_actual(dist_dir)
     problems.extend(collect_problems)
 
-    reserved = sorted(
-        path
-        for path in actual
-        if path == RESERVED_PRODUCTION_MOUNT or path.startswith(f"{RESERVED_PRODUCTION_MOUNT}/")
-    )
-    for path in reserved:
-        problems.append(f"зарезервированный namespace production не должен публиковаться: {path}")
     extra = sorted(actual - allowed)
     missing = sorted(allowed - actual)
     for path in extra:
@@ -296,7 +321,13 @@ def verify_composite_dist(
 
     problems.extend(
         _verify_namespace_manifest(
-            dist_dir, "data/manifest.json", "root", root_dates, root_active_files
+            dist_dir,
+            "data/manifest.json",
+            "root",
+            root_dates,
+            root_active_files,
+            expected_namespace=None,
+            allow_empty=False,
         )
     )
     problems.extend(
@@ -306,6 +337,19 @@ def verify_composite_dist(
             "integration",
             integration_dates,
             integration_active_files,
+            expected_namespace=None,
+            allow_empty=False,
+        )
+    )
+    problems.extend(
+        _verify_namespace_manifest(
+            dist_dir,
+            f"{PRODUCTION_MOUNT}/data/manifest.json",
+            "production",
+            production_dates,
+            production_active_files,
+            expected_namespace=PRODUCTION_MOUNT,
+            allow_empty=not production_dates,
         )
     )
     problems.extend(_verify_html(dist_dir, actual, COMPOSITE_MOUNTS))
