@@ -22,6 +22,9 @@ name: "NewsDigest v3 — импорт ProductionPublicExport (Google Drive → c
         required: false
         default: ""
         type: string
+  # Неактивно до слияния ветки в main и обновления WIF-условия.
+  schedule:
+    - cron: '17 3,7,11,15 * * *' # 06:17, 10:17, 14:17, 18:17 МСК
 
 permissions: {}
 
